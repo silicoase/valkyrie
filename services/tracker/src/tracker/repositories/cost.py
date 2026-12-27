@@ -2,7 +2,8 @@ from collections.abc import Collection, Sequence
 from itertools import batched
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, NamedTuple, cast
+from math import fsum, isclose
+from typing import Annotated, Any, Literal, NamedTuple, cast
 from uuid import UUID, uuid4
 
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ MAX_REPORTED_ROWS_PER_RUN = 100_000
 _HOUR = timedelta(hours=1)
 _LAST_MOMENT_OF_HOUR = _HOUR - timedelta(microseconds=1)
 _SANDBOX_HOUR_COST_BATCH = 1000
+UsageCursor = Literal["next_hour", "recheck_24h", "recheck_96h"]
 
 
 def sandbox_hour_source_id(sandbox_id: str, hour: datetime) -> str:
@@ -625,28 +627,89 @@ class CostRepository:
             .on_conflict_do_nothing(index_elements=["provider", "sandbox_id"])
         )
 
-    def add_sandbox_hour_costs(
-        self, *, provider: str, hour: datetime, usages: Sequence[tuple[UUID, SandboxUsage]]
-    ) -> int:
+    def add_sandbox_hour_costs(self, *, hour: datetime, usages: Sequence[tuple[UUID, SandboxUsage]]) -> int:
         last_moment = hour + _LAST_MOMENT_OF_HOUR
-        attempts = self._sandbox_attempts(provider, [usage.sandbox_id for _, usage in usages])
-        rows = [
-            {
-                "benchmark_id": benchmark_id,
-                "attempt_id": attempts.get(usage.sandbox_id),
-                "cost_type": SANDBOX_COST_TYPE,
-                "resource": resource.value,
-                "source_id": sandbox_hour_source_id(usage.sandbox_id, hour),
-                "provider": provider,
-                "amount_usd": amount_usd,
-                "quantity": quantity,
-                "unit": None if quantity is None else _RESOURCE_UNITS[resource],
-                "usage_end": min(usage.last_end, last_moment) if usage.last_end else last_moment,
-            }
-            for benchmark_id, usage in usages
-            for resource, (quantity, amount_usd) in daytona_resource_costs(usage).items()
-        ]
-        return self._add_resource_costs(rows)
+        ids = [usage.sandbox_id for _, usage in usages]
+        attempts = self._sandbox_attempts(DAYTONA_PROVIDER, ids, lock=True)
+        existing: dict[str | None, dict[str | None, RunCost]] = {}
+        if ids:
+            sources = [sandbox_hour_source_id(sandbox_id, hour) for sandbox_id in ids]
+            for cost in self._session.exec(
+                select(RunCost).where(
+                    col(RunCost.provider) == DAYTONA_PROVIDER,
+                    col(RunCost.cost_type) == SANDBOX_COST_TYPE,
+                    col(RunCost.source_id).in_(sources),
+                )
+            ):
+                existing.setdefault(cost.source_id, {})[cost.resource] = cost
+
+        inserts = []
+        updated = 0
+        for benchmark_id, usage in usages:
+            source_id = sandbox_hour_source_id(usage.sandbox_id, hour)
+            resources = daytona_resource_costs(usage)
+            previous = existing.get(source_id, {})
+            end = min(usage.last_end, last_moment) if usage.last_end else last_moment
+            old_end = None
+            if previous:
+                if any(row.benchmark_id != benchmark_id for row in previous.values()):
+                    continue
+                fallback = previous.get(SandboxResource.CPU.value)
+                if (
+                    len(previous) == 1
+                    and fallback is not None
+                    and fallback.quantity is None
+                    and SandboxResource.CPU not in resources
+                ):
+                    previous = {next(iter(resources)).value: fallback}
+                if not previous.keys() <= resources.keys():
+                    continue
+                old_total = fsum(row.amount_usd for row in previous.values())
+                equal = isclose(usage.total_price, old_total, rel_tol=1e-15)
+                if usage.total_price < old_total and not equal:
+                    continue
+                old_end = next(iter(previous.values())).usage_end
+                if old_end is not None:
+                    old_end = old_end.replace(tzinfo=UTC) if old_end.tzinfo is None else old_end
+                    if usage.last_end is None:
+                        end = old_end
+                    elif end < old_end and old_end != last_moment:
+                        continue
+                if equal and len(resources) == len(previous) and end == old_end:
+                    if not any(
+                        quantity is not None and quantity > (previous[resource.value].quantity or 0)
+                        for resource, (quantity, _) in resources.items()
+                    ):
+                        continue
+
+            for resource, (quantity, amount) in resources.items():
+                unit = _RESOURCE_UNITS[resource] if quantity is not None else None
+                old = previous.get(resource.value)
+                if old is not None:
+                    if quantity is None:
+                        quantity, unit = old.quantity, old.unit
+                    current = old.resource, old.amount_usd, old.quantity, old.unit, old_end
+                    if current != (resource.value, amount, quantity, unit, end):
+                        old.resource = resource.value
+                        old.amount_usd, old.quantity, old.unit, old.usage_end = amount, quantity, unit, end
+                        old.updated_at = datetime.now(UTC)
+                        updated += 1
+                    continue
+                inserts.append(
+                    {
+                        "benchmark_id": benchmark_id,
+                        "attempt_id": attempts.get(usage.sandbox_id),
+                        "cost_type": SANDBOX_COST_TYPE,
+                        "resource": resource.value,
+                        "source_id": source_id,
+                        "provider": DAYTONA_PROVIDER,
+                        "amount_usd": amount,
+                        "quantity": quantity,
+                        "unit": unit,
+                        "usage_end": end,
+                    }
+                )
+        return updated + self._add_resource_costs(inserts)
 
     def _add_resource_costs(self, rows: list[dict[str, Any]]) -> int:
         written = 0
@@ -664,13 +727,13 @@ class CostRepository:
             written += result.rowcount
         return written
 
-    def _sandbox_attempts(self, provider: str, sandbox_ids: list[str]) -> dict[str, str | None]:
-        rows = self._session.exec(
-            select(SandboxRecord.sandbox_id, SandboxRecord.attempt_id).where(
-                col(SandboxRecord.provider) == provider, col(SandboxRecord.sandbox_id).in_(sandbox_ids)
-            )
+    def _sandbox_attempts(self, provider: str, sandbox_ids: list[str], *, lock: bool) -> dict[str, str | None]:
+        query = select(SandboxRecord.sandbox_id, SandboxRecord.attempt_id).where(
+            col(SandboxRecord.provider) == provider, col(SandboxRecord.sandbox_id).in_(sandbox_ids)
         )
-        return dict(rows.all())
+        if lock:
+            query = query.order_by(col(SandboxRecord.sandbox_id)).with_for_update()
+        return dict(self._session.exec(query).all())
 
     def add_sandbox_cost(
         self, *, benchmark_id: UUID, provider: str, sandbox_id: str, amount_usd: float, usage_end: datetime
@@ -679,7 +742,7 @@ class CostRepository:
             insert(RunCost)
             .values(
                 benchmark_id=benchmark_id,
-                attempt_id=self._sandbox_attempts(provider, [sandbox_id]).get(sandbox_id),
+                attempt_id=self._sandbox_attempts(provider, [sandbox_id], lock=False).get(sandbox_id),
                 cost_type=SANDBOX_COST_TYPE,
                 source_id=sandbox_id,
                 provider=provider,
@@ -699,7 +762,7 @@ class CostRepository:
     ) -> bool:
         statement = insert(RunCost).values(
             benchmark_id=benchmark_id,
-            attempt_id=self._sandbox_attempts(provider, [sandbox_id]).get(sandbox_id),
+            attempt_id=self._sandbox_attempts(provider, [sandbox_id], lock=False).get(sandbox_id),
             cost_type=SANDBOX_COST_TYPE,
             source_id=sandbox_id,
             provider=provider,
@@ -986,27 +1049,36 @@ class CostRepository:
             .values(last_seen_at=later_of(col(SandboxRecord.last_seen_at), seen_at))
         )
 
-    def usage_cursor(self, org_id: UUID, secret_name: str, start: datetime) -> datetime:
+    def usage_cursor(
+        self, org_id: UUID, secret_name: str, start: datetime, day_start: datetime, four_day_start: datetime
+    ) -> tuple[datetime, datetime, datetime]:
         self._session.exec(
             insert(SandboxCostCursor)
             .values(org_id=org_id, secret_name=secret_name, next_hour=start)
             .on_conflict_do_nothing(index_elements=["org_id", "secret_name"])
         )
-        return self._session.exec(
-            select(SandboxCostCursor.next_hour).where(
-                col(SandboxCostCursor.org_id) == org_id, col(SandboxCostCursor.secret_name) == secret_name
-            )
+        cursor = self._session.exec(
+            select(SandboxCostCursor)
+            .where(col(SandboxCostCursor.org_id) == org_id, col(SandboxCostCursor.secret_name) == secret_name)
+            .with_for_update()
         ).one()
+        if cursor.recheck_24h is None:
+            cursor.recheck_24h = day_start
+        if cursor.recheck_96h is None:
+            cursor.recheck_96h = four_day_start
+        return cursor.next_hour, cursor.recheck_24h, cursor.recheck_96h
 
-    def advance_usage_cursor(self, org_id: UUID, secret_name: str, hour: datetime, next_hour: datetime) -> bool:
+    def advance_usage_cursor(
+        self, org_id: UUID, secret_name: str, field: UsageCursor, hour: datetime, next_hour: datetime
+    ) -> bool:
         result = self._session.exec(
             update(SandboxCostCursor)
             .where(
                 col(SandboxCostCursor.org_id) == org_id,
                 col(SandboxCostCursor.secret_name) == secret_name,
-                col(SandboxCostCursor.next_hour) == hour,
+                getattr(SandboxCostCursor, field) == hour,
             )
-            .values(next_hour=next_hour)
+            .values({field: next_hour})
         )
         return result.rowcount == 1
 

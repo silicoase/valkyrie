@@ -32,6 +32,7 @@ class BudgetState(Enum):
     ON = auto()
     UNREACHABLE = auto()
     MISCONFIGURED = auto()
+    PENDING = auto()
 
 
 @dataclass(frozen=True)
@@ -107,7 +108,9 @@ def _fetch_policy(model_key: str) -> _PolicyLookup:
 
 
 def quota_pause_label(reason: str) -> str:
-    return f"Model Budget quota paused: {reason.replace('_', ' ')}"
+    if reason in {"budget_unreachable", "registry_snapshot_stale", "shared_meter_unavailable"}:
+        return BudgetWaitReason.UNREACHABLE.label
+    return f"Model Budget admission error: {reason.replace('_', ' ')}"
 
 
 def _cache_failure(
@@ -162,11 +165,6 @@ def dispatch_budget_keys(scopes: Collection[ModelBudgetDispatchScope | None]) ->
 def _resolve_policy(engine: Engine, key: str) -> _PolicyCheck:
     with _policy_cache_lock:
         cached = _policy_cache.get(key)
-    with Session(engine) as reader:
-        enabled = ModelBudgetRepository(reader).known_enabled(key)
-    if cached is not None and monotonic() < cached[0] and _cached_policy_applies(cached[1], known_enabled=enabled):
-        return cached[1]
-
     policy = _fetch_policy(key)
     with Session(engine) as writer:
         repository = ModelBudgetRepository(writer)
@@ -188,10 +186,12 @@ def preflight_budget_policies(
         return {}
     bind = source.get_bind() if isinstance(source, Session) else source
     engine = bind.engine if isinstance(bind, Connection) else bind
+    with Session(engine) as reader:
+        enabled = ModelBudgetRepository(reader).known_enabled_keys(keys)
     remaining = sorted(set(keys))
-    checks: dict[str, Future[_PolicyCheck]] = {}
     completed: dict[str, _PolicyCheck] = {}
     deadline = monotonic() + wait_seconds if wait_seconds is not None else None
+    checks: dict[str, Future[_PolicyCheck]] = {}
     while remaining or checks:
         with _policy_cache_lock:
             for key, future in tuple(_policy_resolutions.items()):
@@ -199,7 +199,14 @@ def preflight_budget_policies(
                     del _policy_resolutions[key]
             unscheduled: list[str] = []
             for key in remaining:
-                if key in _policy_resolutions:
+                cached = _policy_cache.get(key)
+                if (
+                    cached is not None
+                    and monotonic() < cached[0]
+                    and _cached_policy_applies(cached[1], known_enabled=key in enabled)
+                ):
+                    completed[key] = cached[1]
+                elif key in _policy_resolutions:
                     checks[key] = _policy_resolutions[key]
                 elif len(_policy_resolutions) < _POLICY_WORKERS:
                     checks[key] = _policy_resolutions[key] = _policy_workers.submit(_resolve_policy, engine, key)
@@ -208,20 +215,26 @@ def preflight_budget_policies(
             remaining = unscheduled
             pending = {*checks.values(), *_policy_resolutions.values()} if remaining else set(checks.values())
 
+        if wait_seconds == 0 or not pending:
+            break
         timeout = max(0.0, deadline - monotonic()) if deadline is not None else None
         done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+        if not done:
+            break
         for key, future in tuple(checks.items()):
             if future in done:
                 completed[key] = future.result()
                 del checks[key]
-        if deadline is not None and monotonic() >= deadline:
-            break
-    with Session(engine) as reader:
-        enabled = ModelBudgetRepository(reader).known_enabled_keys(keys)
+    if wait_seconds != 0:
+        with Session(engine) as reader:
+            enabled = ModelBudgetRepository(reader).known_enabled_keys(keys)
     states = dict.fromkeys(keys, BudgetState.OFF)
     for key in enabled:
         result = completed.get(key)
         states[key] = BudgetState.UNREACHABLE if result is None else result.failure or BudgetState.ON
+    if wait_seconds == 0:
+        for key in set(keys) - completed.keys():
+            states[key] = BudgetState.PENDING
     return states
 
 
@@ -259,6 +272,8 @@ def scope_budget_state(
         return BudgetState.MISCONFIGURED
     if BudgetState.UNREACHABLE in states:
         return BudgetState.UNREACHABLE
+    if BudgetState.PENDING in states:
+        return BudgetState.PENDING
     return BudgetState.ON if BudgetState.ON in states else BudgetState.OFF
 
 
@@ -279,16 +294,23 @@ def run_budget_policy(model_key: str, run_ids: tuple[UUID, ...]) -> budget_clien
     return policy if policy.enabled else None
 
 
+def confirmed_budget_concurrency_by_run(
+    benchmarks: Collection[Benchmark], repository: ModelBudgetRepository
+) -> dict[UUID, bool]:
+    configured = budget_client.budget_configured()
+    keys_by_run = {
+        run.id: scope_budget_keys(dispatch_scope(run.arguments.contract, run.model_budget_binding))
+        if configured and run.arguments.use_default_concurrency
+        else set()
+        for run in benchmarks
+    }
+    keys = {key for models in keys_by_run.values() for key in models}
+    enabled = repository.known_enabled_keys(keys) if keys else set()
+    return {run_id: not models.isdisjoint(enabled) for run_id, models in keys_by_run.items()}
+
+
 def confirmed_budget_controls_concurrency(benchmark: Benchmark, repository: ModelBudgetRepository) -> bool:
-    if not benchmark.arguments.use_default_concurrency:
-        return False
-    scope = dispatch_scope(benchmark.arguments.contract, benchmark.model_budget_binding)
-    state = (
-        scope_budget_state(scope, lambda key: BudgetState.ON if repository.known_enabled(key) else BudgetState.OFF)
-        if budget_client.budget_configured()
-        else BudgetState.OFF
-    )
-    return budget_controls_concurrency(benchmark, state)
+    return confirmed_budget_concurrency_by_run((benchmark,), repository)[benchmark.id]
 
 
 def remember_claim_policies(
@@ -384,6 +406,8 @@ def budget_scope_wait(state: BudgetState) -> BudgetWaitReason | None:
         return BudgetWaitReason.UNREACHABLE
     if state is BudgetState.MISCONFIGURED:
         return BudgetWaitReason.MISCONFIGURED
+    if state is BudgetState.PENDING:
+        return BudgetWaitReason.PENDING
     return None
 
 

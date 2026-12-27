@@ -1,9 +1,10 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import sentry_sdk
+from benchmark_service import SandboxAccountRejectedError
 from sqlalchemy import Engine
 from sqlmodel import Session
 
@@ -17,6 +18,7 @@ from tracker.repositories.benchmark import BenchmarkRepository
 from tracker.repositories.organization import OrganizationRepository
 from tracker.repositories.run_hold import RunHoldRepository
 from tracker.repositories.wallet import WalletRepository
+from tracker.services.sandboxes import rejected_by_own_account
 from tracker.services.wallet.price import runs_on_own_keys
 
 logger = get_logger(__name__)
@@ -24,6 +26,7 @@ logger = get_logger(__name__)
 TICK_SECONDS = 60
 CLEANUP_BATCH_SIZE = 8
 CLEANUP_TIMEOUT_SECONDS = 15
+REJECTED_ACCOUNT_RETRY_DELAY = timedelta(hours=1)
 
 StopRun = Callable[[Benchmark, Org, str], Awaitable[None]]
 CleanupRun = Callable[[WalletStopCleanup, Benchmark, Org], Awaitable[None]]
@@ -76,6 +79,12 @@ async def cleanup_pending(bind: Engine, cleanup_run: CleanupRun | None) -> None:
             await asyncio.wait_for(cleanup_run(cleanup, run, org), timeout=CLEANUP_TIMEOUT_SECONDS)
             with Session(bind) as session:
                 WalletRepository(session).complete_stop_cleanup(cleanup.id)
+        except SandboxAccountRejectedError as error:
+            with Session(bind) as session:
+                WalletRepository(session).defer_stop_cleanup(cleanup.id, REJECTED_ACCOUNT_RETRY_DELAY)
+            logger.warning("A held run's sandbox account rejected cleanup: %s", error, extra={"run_id": str(run.id)})
+            if not rejected_by_own_account(error, run, org):
+                sentry_sdk.capture_exception(error)
         except Exception as error:
             logger.error("Retrying a held run's sandbox cleanup failed", exc_info=error)
             sentry_sdk.capture_exception(error)

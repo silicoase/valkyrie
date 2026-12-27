@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from sqlmodel import Session
 
 from executor_protocol import ExecutorDispatchStatus
-from tracker.domain import BenchmarkStatus, TaskStatus
+from tracker.domain import BenchmarkStatus, CleanStopReason, TaskStatus
 from tracker.executor.control_queue import task_attempt_id
 from tracker.executor.release_control import ReleaseControlError, get_executor_admission
 from tracker.repositories.benchmark import BenchmarkRepository
@@ -53,6 +53,7 @@ def begin_maintenance(session: Session, *, target_sha: str) -> MaintenanceStopSu
     dispatches = ExecutorDispatchRepository(session).lock_active()
     for dispatch in dispatches:
         dispatch.status = ExecutorDispatchStatus.FAILED
+        dispatch.failure_reason = CleanStopReason.MAINTENANCE
         dispatch.finished_at = finished_at
         ExecutorDispatchRepository(session).save(dispatch)
         ExecutorDispatchRepository(session).delete_payload(dispatch.id)

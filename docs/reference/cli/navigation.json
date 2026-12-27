@@ -8,6 +8,7 @@
   "reference/cli/queue",
   "reference/cli/project",
   "reference/cli/secret",
+  "reference/cli/registry",
   "reference/cli/provider",
   "reference/cli/login",
   "reference/cli/profile",

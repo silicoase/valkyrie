@@ -29,7 +29,7 @@ from tracker.leader_loop import LeaderLoop
 from tracker.logging import get_logger
 from tracker.services.sandboxes.costs import sweep_priced_sandbox_costs
 from tracker.modal_cost import sweep_modal_costs
-from tracker.repositories.cost import CostRepository, SandboxUsage
+from tracker.repositories.cost import CostRepository, SandboxUsage, UsageCursor
 from tracker.repositories.organization import OrganizationRepository
 from tracker.repositories.provider_secret import ProviderSecretRepository
 from tracker.config import AUTH_REQUIRED
@@ -51,6 +51,8 @@ RATE_LIMIT_RETRY_SECONDS = 5.0
 RATE_LIMIT_MAX_WAIT_SECONDS = 30.0
 SWEEP_TIME_BUDGET = timedelta(minutes=10)
 USAGE_SETTLE_LAG = timedelta(hours=2)
+DAY_RECHECK = timedelta(hours=24)
+FOUR_DAY_RECHECK = timedelta(hours=96)
 ACCOUNTING_START = datetime(2026, 11, 1, tzinfo=UTC)
 DAYTONA_PROVIDER = "daytona"
 SWEEP_INTERVAL_SECONDS = 900.0
@@ -344,6 +346,20 @@ class _HourPlan:
         return sum(usage.total_price for usage in self.unmatched if usage is not None)
 
 
+@dataclass(eq=False)
+class _Pass:
+    account: UsageAccount
+    org: Org
+    field: UsageCursor
+    lag: timedelta
+    hour: datetime
+    last_hour: datetime
+
+    @property
+    def initial(self) -> bool:
+        return self.field == "next_hour"
+
+
 class _CursorSweep:
     def __init__(
         self,
@@ -363,15 +379,19 @@ class _CursorSweep:
         self.unmatched_sandboxes = 0
         self.unmatched_usd = 0.0
 
-    async def read(self, account: UsageAccount, org: Org, hour: datetime) -> bool:
+    async def read(self, cursor: _Pass) -> bool:
         try:
-            return await self._price_hour(account, org, hour)
+            listed = await self._listing(cursor.account, cursor.org, cursor.hour)
+            return await database_call(lambda: self._write_and_advance(cursor, listed))
         except Exception as error:
+            if isinstance(self.bind, Connection) and self.bind.invalidated:
+                raise
             logger.warning(
                 "Sandbox usage hour unavailable, keeping the cursor",
                 extra={
-                    "org_id": str(account.org_id),
-                    "hour": hour.isoformat(),
+                    "org_id": str(cursor.account.org_id),
+                    "hour": cursor.hour.isoformat(),
+                    "lag_hours": cursor.lag // USAGE_SLICE_WIDTH,
                     "error_type": type(error).__name__,
                     "http_status": getattr(error, "status", None),
                     "reason": str(error) if isinstance(error, DaytonaUsageAccessError) else None,
@@ -379,16 +399,10 @@ class _CursorSweep:
             )
             return False
 
-    async def _price_hour(self, account: UsageAccount, org: Org, hour: datetime) -> bool:
-        listed = await self._listing(account, org, hour)
-        plan = await database_call(lambda: self._plan(listed))
-        return await database_call(lambda: self._write_and_advance(account, hour, plan))
-
-    def _plan(self, listed: HourUsage) -> _HourPlan:
-        with Session(self.bind) as session:
-            costs = CostRepository(session)
-            owners = costs.sandbox_owners(DAYTONA_PROVIDER, list(listed))
-            lifetime = costs.priced_source_ids(DAYTONA_PROVIDER, list(owners))
+    @staticmethod
+    def _plan(costs: CostRepository, listed: HourUsage) -> _HourPlan:
+        owners = costs.sandbox_owners(DAYTONA_PROVIDER, list(listed))
+        lifetime = costs.priced_source_ids(DAYTONA_PROVIDER, list(owners))
         unpriced = [
             sandbox_id
             for sandbox_id, usage in listed.items()
@@ -398,13 +412,17 @@ class _CursorSweep:
             raise SandboxUsageUnpriced(unpriced[0])
         return _HourPlan(listed=listed, owners=owners, lifetime=lifetime)
 
-    def _write_and_advance(self, account: UsageAccount, hour: datetime, plan: _HourPlan) -> bool:
+    def _write_and_advance(self, cursor: _Pass, listed: HourUsage) -> bool:
+        account, hour = cursor.account, cursor.hour
         with Session(self.bind) as session:
             costs = CostRepository(session)
-            written = costs.add_sandbox_hour_costs(provider=DAYTONA_PROVIDER, hour=hour, usages=plan.priced)
-            if plan.unmatched:
+            plan = self._plan(costs, listed)
+            written = costs.add_sandbox_hour_costs(hour=hour, usages=plan.priced)
+            if cursor.initial and plan.unmatched:
                 costs.record_unmatched_usage(account.org_id, account.secret_name, hour, plan.unmatched)
-            if not costs.advance_usage_cursor(account.org_id, account.secret_name, hour, hour + USAGE_SLICE_WIDTH):
+            if not costs.advance_usage_cursor(
+                account.org_id, account.secret_name, cursor.field, hour, hour + USAGE_SLICE_WIDTH
+            ):
                 session.rollback()
                 logger.warning(
                     "Sandbox usage cursor moved by another worker",
@@ -413,13 +431,15 @@ class _CursorSweep:
                 return False
             session.commit()
         self.written += written
-        self.unmatched_sandboxes += len(plan.unmatched)
-        self.unmatched_usd += plan.unmatched_usd
+        if cursor.initial:
+            self.unmatched_sandboxes += len(plan.unmatched)
+            self.unmatched_usd += plan.unmatched_usd
         logger.info(
             "Sandbox usage hour priced",
             extra={
                 "org_id": str(account.org_id),
                 "hour": hour.isoformat(),
+                "lag_hours": cursor.lag // USAGE_SLICE_WIDTH,
                 "listing_rows_written": written,
                 "sandboxes_with_lifetime_cost": len(plan.lifetime),
                 "unmatched_sandboxes": len(plan.unmatched),
@@ -429,9 +449,9 @@ class _CursorSweep:
         return True
 
     async def _listing(self, account: UsageAccount, org: Org, hour: datetime) -> HourUsage:
-        if account not in self.readers:
-            self.readers[account] = await self.stack.enter_async_context(self.open_usage(org, account.secret_name))
         async with asyncio.timeout(self.deadline - monotonic()):
+            if account not in self.readers:
+                self.readers[account] = await self.stack.enter_async_context(self.open_usage(org, account.secret_name))
             usage = await self.readers[account](hour, hour + USAGE_SLICE_WIDTH)
         self.hours_read += 1
         return usage
@@ -444,8 +464,7 @@ async def sweep_sandbox_costs(
     open_usage: UsageOpener = open_daytona_usage,
 ) -> int:
     deadline = monotonic() + SWEEP_TIME_BUDGET.total_seconds()
-    newest_hour = _hour_of(now - USAGE_SETTLE_LAG) - USAGE_SLICE_WIDTH
-    accounts, cursors, last_hours = await database_call(lambda: _load_accounts_and_cursors(bind, newest_hour))
+    cursors = await database_call(lambda: _load_accounts_and_cursors(bind, now))
     async with AsyncExitStack() as stack:
         sweep = _CursorSweep(
             bind,
@@ -453,17 +472,14 @@ async def sweep_sandbox_costs(
             open_usage=open_usage,
             stack=stack,
         )
-        await _read_ready_hours(sweep, accounts, cursors, last_hours)
-    _log_sweep(sweep, cursors, last_hours)
+        await _read_ready_hours(sweep, cursors)
+    _log_sweep(sweep, cursors)
     return sweep.written
 
 
-def _load_accounts_and_cursors(
-    bind: Engine | Connection, newest_hour: datetime
-) -> tuple[dict[UsageAccount, Org], dict[UsageAccount, datetime], dict[UsageAccount, datetime]]:
-    accounts: dict[UsageAccount, Org] = {}
-    cursors: dict[UsageAccount, datetime] = {}
-    last_hours: dict[UsageAccount, datetime] = {}
+def _load_accounts_and_cursors(bind: Engine | Connection, now: datetime) -> list[_Pass]:
+    last_closed = _hour_of(now) - USAGE_SLICE_WIDTH
+    cursors: list[_Pass] = []
     with Session(bind, expire_on_commit=False) as session:
         costs = CostRepository(session)
         orgs = OrganizationRepository(session)
@@ -481,45 +497,49 @@ def _load_accounts_and_cursors(
             UsageAccount(org_id=use.org_id, secret_name=use.secret_name): use.last_finished_at
             for use in costs.sandbox_accounts_in_use(DAYTONA_PROVIDER, ACCOUNTING_START)
         }
-        for account in configured | last_used.keys():
+        for account in sorted(configured | last_used.keys(), key=lambda account: (account.org_id, account.secret_name)):
             if (org := orgs.get(account.org_id)) is None:
                 continue
             last_finished_at = None if account in configured else last_used[account]
             last_hour = (
-                newest_hour
+                last_closed
                 if last_finished_at is None
-                else min(newest_hour, _hour_of(_as_utc(last_finished_at)) + USAGE_SLICE_WIDTH)
+                else min(last_closed, _hour_of(_as_utc(last_finished_at)) + USAGE_SLICE_WIDTH)
             )
-            cursor = _as_utc(costs.usage_cursor(account.org_id, account.secret_name, ACCOUNTING_START))
-            if account in configured or cursor <= last_hour:
-                accounts[account] = org
-                cursors[account] = cursor
-                last_hours[account] = last_hour
+            initial, day, four_day = costs.usage_cursor(
+                account.org_id,
+                account.secret_name,
+                ACCOUNTING_START,
+                max(ACCOUNTING_START, last_closed - DAY_RECHECK),
+                max(ACCOUNTING_START, last_closed - FOUR_DAY_RECHECK),
+            )
+            first = _as_utc(initial)
+            initial_end = min(last_hour, last_closed - USAGE_SETTLE_LAG)
+            cursors.append(_Pass(account, org, "next_hour", USAGE_SETTLE_LAG, first, initial_end))
+            recheck_end = min(last_hour, first - USAGE_SLICE_WIDTH)
+            day_end = min(recheck_end, last_closed - DAY_RECHECK)
+            four_day_end = min(recheck_end, last_closed - FOUR_DAY_RECHECK)
+            cursors.append(_Pass(account, org, "recheck_24h", DAY_RECHECK, _as_utc(day), day_end))
+            cursors.append(_Pass(account, org, "recheck_96h", FOUR_DAY_RECHECK, _as_utc(four_day), four_day_end))
         session.commit()
-    return accounts, cursors, last_hours
+    return cursors
 
 
-async def _read_ready_hours(
-    sweep: _CursorSweep,
-    accounts: dict[UsageAccount, Org],
-    cursors: dict[UsageAccount, datetime],
-    last_hours: dict[UsageAccount, datetime],
-) -> None:
-    stopped: set[UsageAccount] = set()
-    while monotonic() < sweep.deadline:
-        ready = [account for account, hour in cursors.items() if hour <= last_hours[account] and account not in stopped]
-        if not ready:
-            return
-        account = min(ready, key=lambda account: cursors[account])
-        if await sweep.read(account, accounts[account], cursors[account]):
-            cursors[account] += USAGE_SLICE_WIDTH
+async def _read_ready_hours(sweep: _CursorSweep, cursors: list[_Pass]) -> None:
+    ready = [cursor for cursor in cursors if cursor.hour <= cursor.last_hour]
+    while ready and monotonic() < sweep.deadline:
+        cursor = min(ready, key=lambda c: (not c.initial, c.hour + c.lag))
+        if await sweep.read(cursor):
+            cursor.hour += USAGE_SLICE_WIDTH
+            if cursor.hour <= cursor.last_hour:
+                continue
+        if cursor.account in sweep.readers:
+            ready.remove(cursor)
         else:
-            stopped.add(account)
+            ready = [other for other in ready if other.account != cursor.account]
 
 
-def _log_sweep(
-    sweep: _CursorSweep, cursors: dict[UsageAccount, datetime], last_hours: dict[UsageAccount, datetime]
-) -> None:
+def _log_sweep(sweep: _CursorSweep, cursors: list[_Pass]) -> None:
     logger.info(
         "Sandbox cost sweep complete",
         extra={
@@ -530,8 +550,9 @@ def _log_sweep(
             "call_interval_seconds": _usage_call_pacer.interval,
             "hours_behind": max(
                 (
-                    int((last_hours[account] + USAGE_SLICE_WIDTH - hour) / USAGE_SLICE_WIDTH)
-                    for account, hour in cursors.items()
+                    int((c.last_hour + USAGE_SLICE_WIDTH - c.hour) / USAGE_SLICE_WIDTH)
+                    for c in cursors
+                    if c.initial and c.hour <= c.last_hour
                 ),
                 default=0,
             ),
@@ -549,5 +570,9 @@ class AutomaticSandboxCost(LeaderLoop):
     async def work(self) -> None:
         now = datetime.now(UTC)
         await sweep_modal_costs(engine, now=now)
-        await sweep_sandbox_costs(engine, now=now)
-        await sweep_priced_sandbox_costs(engine, now=now)
+        try:
+            await sweep_sandbox_costs(self.lock.connection, now=now)
+        finally:
+            self.lock.discard_invalidated_connection()
+        if await self.lock.still_held():
+            await sweep_priced_sandbox_costs(engine, now=now)

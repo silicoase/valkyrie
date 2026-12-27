@@ -211,11 +211,20 @@ class BudgetModelPolicy(_ModelPolicy[BudgetGatewayPolicy, BudgetPolicySettings, 
     pass
 
 
+class ModelPolicyAdmission(BaseModel):
+    observed_at: AwareDatetime
+    target_tpm: int
+    rolling_tpm: int
+    unused_reservations: int
+    remaining_tpm: int
+
+
 class ModelPolicyView(_ModelPolicy[GatewayModelPolicy, EffectiveModelPolicy, BudgetPolicyUpdate]):
     used_tpm: int | None = None
     defaults: EffectiveModelPolicy = DEFAULT_POLICY
     policy_revision: int | None = None
     pending_enabled_members: list[str] = Field(default_factory=list)
+    admission: ModelPolicyAdmission | None = None
 
     @field_serializer("overrides")
     def serialize_overrides(self, overrides: BudgetPolicyUpdate) -> dict[str, object]:

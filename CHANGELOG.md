@@ -1,5 +1,31 @@
 # Changelog
 
+## v2026.12.27
+
+### CLI
+
+- Add `valkyrie registry` commands to manage private container registry credentials.
+- Add `valkyrie registry test` to verify saved container registry credentials before a run.
+
+### Tracker
+
+- Correct missing or incomplete Daytona sandbox costs when usage arrives late.
+- Distinguish unavailable Budget admission from quota waits on runs and tasks.
+- Record each model call's tokens, cache writes included, in built-in agent trajectories.
+- Keep built-in agent trajectories publishable when a run is cut off mid-call.
+- Record subagents and call timing in built-in Claude Code trajectories.
+- Archiving a project denies pending budget and Gateway key requests.
+- Add private container registry credentials support for pre-built task images.
+- Auto-match private container registry credentials by image host.
+- Add registry connection test endpoint for saved container registry secrets.
+- Return HTTP 409 when reading or updating a secret marked for deletion.
+- Return 424 instead of 502 when a custom benchmark service fails.
+- Explain which key to fix when Daytona v2 rejects the sandbox credentials.
+- Warn when a Dockerfile final stage builds FROM an earlier stage.
+- Preserve agent auth errors instead of wrapping them as DNS failures.
+- Classify Daytona v2 Dockerfile 400 rejections as image build errors.
+- Fix private registry auth on Modal, regrades, step overrides, and non-root Docker images.
+
 ## v2026.12.23
 
 ### CLI

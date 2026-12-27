@@ -715,6 +715,10 @@ class ValsSandboxProvider(SandboxProvider):
 
     async def _template(self, request: SandboxCreateRequest, deadline: float) -> dict[str, Any]:
         match request.source:
+            case ImageSource(registry_auth=registry_auth) if registry_auth is not None:
+                raise UnsupportedSandboxConfigError(
+                    "Vals Sandbox does not support private container registry credentials yet"
+                )
             case ImageSource(image=image) if is_dind(image):
                 template = {"type": "dockerfile", "dockerfile": dind_dockerfile(image)}
                 return {"type": "built", "ref": await self._build(template, request, deadline)}

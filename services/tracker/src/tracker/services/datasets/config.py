@@ -286,6 +286,7 @@ class EnvironmentConfig(NetworkSettings):
     network_mode: NetworkMode | None = None
     build_timeout_sec: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     docker_image: str | None = None
+    registry_secret: str | None = None
     snapshot: str | None = None
     snapshot_target: str | None = None
     os: TaskOS = TaskOS.LINUX
@@ -331,6 +332,13 @@ class EnvironmentConfig(NetworkSettings):
             raise ValueError(f"{info.field_name} must be a normalized absolute path such as '/app'. Got: {value!r}")
         return normalized
 
+    @field_validator("registry_secret")
+    @classmethod
+    def check_registry_secret(cls, value: str | None) -> str | None:
+        if value is not None and (not value or any(ch.isspace() for ch in value) or "#" in value):
+            raise ValueError(f"registry_secret must be a secret name without spaces or '#'. Got: {value!r}")
+        return value
+
     @model_validator(mode="after")
     def a_snapshot_is_the_only_source(self) -> Self:
         if self.snapshot_target is not None and self.snapshot is None:
@@ -339,6 +347,8 @@ class EnvironmentConfig(NetworkSettings):
             raise ValueError("snapshot and docker_image are both sandbox sources. Set only one.")
         if self.snapshot is not None and self.gpus:
             raise ValueError("a snapshot sandbox can't request gpus.")
+        if self.registry_secret is not None and self.docker_image is None:
+            raise ValueError("registry_secret is only valid with docker_image.")
         return self
 
     @field_validator("mcp_servers")

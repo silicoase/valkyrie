@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from grpclib import GRPCError, Status
@@ -32,6 +32,7 @@ from benchmark_service.sandbox.modal import ModalProviderConfig, ModalSandbox, M
 from benchmark_service.sandbox.types import (
     DockerfileSource,
     ImageSource,
+    RegistryAuth,
     Resources,
     SandboxBuildError,
     SandboxCommandError,
@@ -263,6 +264,41 @@ def _from_dockerfile(path: str, **kwargs: Any) -> tuple[str, str, dict[str, Any]
 
 def _config() -> ModalProviderConfig:
     return ModalProviderConfig(MODAL_TOKEN_ID="id", MODAL_TOKEN_SECRET="secret")
+
+
+@pytest.mark.description(
+    "Modal submits registry credentials only for the requested image host or its Docker Hub alias."
+)
+@pytest.mark.parametrize(
+    ("image", "registry", "allowed"),
+    [
+        ("ghcr.io/acme/image:v1", "GHCR.IO", True),
+        ("acme/image:v1", "index.docker.io", True),
+        ("registry-1.docker.io/acme/image:v1", "docker.io", True),
+        ("ghcr.io/acme/image:v1", "other.example", False),
+        ("localhost:5000/acme/image:v1", "localhost:5001", False),
+        ("alpine:v1", "ghcr.io", False),
+        ("Acme/image:v1", "docker.io", False),
+    ],
+)
+def test_modal_registry_credentials_match_image(
+    monkeypatch: pytest.MonkeyPatch, image: str, registry: str, allowed: bool
+) -> None:
+    provider = ModalSandboxProvider(_config())
+    from_registry = MagicMock()
+    secret = MagicMock()
+    monkeypatch.setattr(modal_module, "Image", SimpleNamespace(from_registry=from_registry))
+    monkeypatch.setattr(modal_module, "Secret", SimpleNamespace(from_dict=secret))
+    source = ImageSource(image=image, registry_auth=RegistryAuth(registry=registry, username="bot", password="token"))
+
+    if allowed:
+        provider._resolve_image(source, MagicMock())
+        from_registry.assert_called_once_with(image, secret=secret.return_value)
+    else:
+        with pytest.raises(UnsupportedSandboxConfigError, match="must match the image's registry host"):
+            provider._resolve_image(source, MagicMock())
+        secret.assert_not_called()
+        from_registry.assert_not_called()
 
 
 def _sandbox(inner: FakeInnerSandbox, name: str | None = None) -> ModalSandbox:

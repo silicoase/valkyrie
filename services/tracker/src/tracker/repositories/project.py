@@ -288,10 +288,16 @@ class ProjectRepository:
         return _json_or_raise(response, KeyConflictError)
 
     def limit_requests(
-        self, project: Project, method: str, path: str = "", body: object = None, kind: RequestKind = "limit"
+        self,
+        org_id: UUID,
+        project_id: UUID,
+        method: str,
+        path: str = "",
+        body: object = None,
+        kind: RequestKind = "limit",
     ) -> Any:
         try:
-            response = self._service.limit_requests(project, method, path, body, kind)
+            response = self._service.limit_requests(org_id, project_id, method, path, body, kind)
         except httpx.HTTPError as error:
             raise ProjectServiceUnavailableError() from error
         return _json_or_raise(response, ProjectLimitRequestDecidedError, not_found=ProjectLimitRequestNotFoundError)

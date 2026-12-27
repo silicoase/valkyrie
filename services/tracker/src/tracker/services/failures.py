@@ -5,6 +5,7 @@ from typing import NamedTuple
 
 from benchmark_service.client import (
     BenchmarkServiceError,
+    BenchmarkServiceInvalidResponseError,
     BenchmarkServiceStreamError,
     BenchmarkServiceUnauthenticatedError,
 )
@@ -200,8 +201,9 @@ def describe_failure(
             cause_code=getattr(exc, "cause_code", None) or labels.cause_code,
             transient=transient if labels.transient is None else labels.transient,
         )
-    if isinstance(exc, ValidationError):
-        return _incompatible_response(exc, phase)
+    invalid_body = exc.__cause__ if isinstance(exc, BenchmarkServiceInvalidResponseError) else exc
+    if isinstance(invalid_body, ValidationError):
+        return _incompatible_response(invalid_body, phase)
     if isinstance(exc, InvalidStatus):
         status = exc.response.status_code
         return Failure(
@@ -243,6 +245,17 @@ def is_rejected_request(status: int | None) -> bool:
 def _benchmark_service_request(
     exc: BenchmarkServiceError, message: str, category: FailureCategory, phase: FailurePhase | None
 ) -> Failure:
+    if isinstance(exc, BenchmarkServiceInvalidResponseError):
+        return Failure(
+            exc,
+            message,
+            category,
+            "benchmark_service",
+            "decode_task_response",
+            phase,
+            cause_code="incompatible_response",
+            transient=False,
+        )
     if isinstance(exc, BenchmarkServiceUnauthenticatedError) or is_rejected_request(exc.status_code):
         status_cause = f"http_{exc.status_code}" if exc.status_code is not None else None
         return Failure(

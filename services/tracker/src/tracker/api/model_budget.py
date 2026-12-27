@@ -5,7 +5,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from model_budget_wire import BudgetModelPolicy, ModelPolicyView
+from model_budget_wire import BudgetModelPolicy, ModelPolicyAdmission, ModelPolicyView
 from tracker.auth.identity import LoginIdentity, get_current_login
 from tracker.clients.model_budget import BUDGET_URL, BudgetPolicyUpdate, operator_request
 from tracker.config import PLATFORM_ADMIN_PERMISSION
@@ -29,8 +29,10 @@ _WRITE_ERRORS: dict[int | str, dict[str, Any]] = {
 
 
 class BudgetModelPolicyDetail(BudgetModelPolicy):
+    admission: ModelPolicyAdmission | None
     running_tasks: int
     held_tasks: int
+    waiting_by_reason: dict[str, int]
 
 
 class BudgetPolicyValidationError(BaseModel):
@@ -103,7 +105,10 @@ def _show(
         )
     counts = repository.budget_task_counts(policy.quota_members)
     return BudgetModelPolicyDetail(
-        **policy.model_dump(), running_tasks=counts.running_tasks, held_tasks=counts.held_tasks
+        **policy.model_dump(),
+        running_tasks=counts.running_tasks,
+        held_tasks=counts.held_tasks,
+        waiting_by_reason=counts.waiting_by_reason,
     )
 
 

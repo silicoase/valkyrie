@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from enum import Enum
+from enum import Enum, StrEnum
 
 
 class BudgetWaitReason(str, Enum):
@@ -16,10 +16,10 @@ class BudgetWaitReason(str, Enum):
 
 _BUDGET_WAIT_LABELS = {
     BudgetWaitReason.PENDING: "waiting for Model Budget admission",
-    BudgetWaitReason.UNREACHABLE: "model budget unreachable",
+    BudgetWaitReason.UNREACHABLE: "Model Budget admission unavailable",
     BudgetWaitReason.MISCONFIGURED: "model budget misconfigured",
-    BudgetWaitReason.QUOTA: "waiting for room on the quota",
-    BudgetWaitReason.HISTORY: "no eligible benchmark history before this attempt",
+    BudgetWaitReason.QUOTA: "waiting for Model Budget quota",
+    BudgetWaitReason.HISTORY: "waiting for benchmark history",
 }
 
 
@@ -189,3 +189,11 @@ ACCOUNT_REJECTION_SOURCE = "account"
 
 def failure_cause_key(error_type: str | None, cause_code: str | None) -> str:
     return f"{error_type or ''}:{cause_code or ''}"
+
+
+class CleanStopReason(StrEnum):
+    RUN_ERROR = "RUN_ERROR"
+    FORCE_STOPPED = "FORCE_STOPPED"
+    RUN_FINALIZED = "RUN_FINALIZED"
+    SUPERSEDED = "SUPERSEDED"
+    MAINTENANCE = "MAINTENANCE"

@@ -21,7 +21,8 @@ The project service will own each project, its limit, its key secret and its tot
 - `POST /orgs/{org_id}/projects/{project_id}/limit-requests` with `{"limit_dollars": "120", "reason": "full rerun"}` records the requested total in `project_limit_request`.
   - Projects automatically approves increases to an existing limit when the new total is at most $500. Other requests start pending.
 - `GET` on the same path lists the project's requests, newest first.
-- `GET /limit-requests?status=pending` lists pending limit requests across organizations for live projects, newest first, each with its `org_id`. Tracker serves it to platform admins.
+- `GET /limit-requests?status=pending` lists pending limit requests across organizations, newest first, each with its `org_id`. Tracker serves it to platform admins.
+- Archiving permanently denies pending limit and Gateway key requests. Restore the project before filing new requests.
 - `POST .../limit-requests/{request_id}/approve` saves the raise's limit as `PUT .../limit` does, and `.../deny` closes it without one. Tracker checks who may decide; this service trusts its token.
 - `POST /orgs/{org_id}/projects/{project_id}/key-requests` with the same body files the project's Gateway key request in `project_key_request`, or returns its open one. If the request or the existing project limit exceeds $500, approval requires an explicit decision.
 - `GET /key-requests?status=pending` lists every org's key requests, and `POST .../key-requests/{request_id}/approve` or `/deny` decides one.
@@ -30,7 +31,7 @@ The project service will own each project, its limit, its key secret and its tot
   - Activation sends `verifier_hash`, `project_organization_id`, `project_environment` and `changed_at_us` to `PUT /admin/managed-auth/machine/projects/{id}/keys/{request_id}`.
   - That call and the sync worker use `MODEL_GATEWAY_PROJECT_AUTH_KEY`, the shared project auth key the limit-exceeded writes also use. While it is unset, approval returns 503 and changes nothing.
   - The key, request decision, limit, binding and queued activation commit together.
-  - If approval fails after storing the secret, retry approval to reuse it. Once the secret is stored, `/deny` returns 409.
+  - If approval fails after storing the secret, `/deny` returns 409 and retrying approval reuses it. Archiving instead denies the request and leaves the unused secret in storage.
 - Until `MODEL_GATEWAY_LEGACY_RETIRED=true`, Projects sends unconfirmed limits to Gateway's `PUT /admin/managed-auth/machine/projects/{id}/budget`, retrying the same version every 30 seconds. Archive and restore also update the legacy policy for a bound project.
 - After retirement, Projects sends key changes and cap decisions, not dollar amounts. Key sync continues independently of the spend sweep.
 - Gateway calls carry `VALKYRIE_STAGE` as `project_environment`, except `smith`, which sends `prod`.

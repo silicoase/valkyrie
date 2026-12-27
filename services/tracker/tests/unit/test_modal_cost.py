@@ -339,8 +339,10 @@ class TestLeaderRunsBothSweeps:
         monkeypatch.setattr(sandbox_cost, "sweep_sandbox_costs", daytona)
         monkeypatch.setattr(sandbox_cost, "sweep_modal_costs", modal)
         monkeypatch.setattr(sandbox_cost, "sweep_priced_sandbox_costs", AsyncMock())
+        worker = sandbox_cost.AutomaticSandboxCost()
+        worker.lock = Mock(still_held=AsyncMock(return_value=True))
 
-        await sandbox_cost.AutomaticSandboxCost().work()
+        await worker.work()
 
         daytona.assert_awaited_once()
         modal.assert_awaited_once()

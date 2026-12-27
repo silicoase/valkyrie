@@ -262,17 +262,19 @@ def test_budget_policy_matches_agent_model(monkeypatch: pytest.MonkeyPatch, data
 
 @pytest.mark.description("Budget denials distinguish quota pressure and an unavailable meter.")
 @pytest.mark.parametrize(
-    ("reason", "meter_unavailable", "expected"),
+    ("reason", "meter_unavailable", "quota_pause", "expected"),
     [
-        ("merged_fit", False, BudgetWaitReason.QUOTA),
-        ("cache_accounting_in_use", False, BudgetWaitReason.QUOTA),
-        ("shared_meter_unavailable", True, BudgetWaitReason.UNREACHABLE),
-        ("registry_snapshot_stale", True, BudgetWaitReason.UNREACHABLE),
+        ("merged_fit", False, None, BudgetWaitReason.QUOTA),
+        ("cache_accounting_in_use", False, "cache_accounting_in_use", BudgetWaitReason.MISCONFIGURED),
+        ("shared_meter_unavailable", True, None, BudgetWaitReason.UNREACHABLE),
+        ("registry_snapshot_stale", True, None, BudgetWaitReason.UNREACHABLE),
     ],
 )
-def test_budget_wait_reason(reason: str, meter_unavailable: bool, expected: BudgetWaitReason) -> None:
+def test_budget_wait_reason(
+    reason: str, meter_unavailable: bool, quota_pause: str | None, expected: BudgetWaitReason
+) -> None:
     denial = budget_client.ReservationDecision(
-        admitted=False, reason=reason, shared_meter_unavailable=meter_unavailable
+        admitted=False, reason=reason, shared_meter_unavailable=meter_unavailable, quota_pause=quota_pause
     )
 
     assert budget_admission._wait_for_reservation(denial) is expected

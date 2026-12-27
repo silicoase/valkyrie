@@ -1,7 +1,9 @@
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+import threading
 from uuid import UUID, uuid4
 
 import pytest
@@ -21,6 +23,7 @@ from tracker.exceptions import GatewayUnavailableError
 from tracker.repositories.fleet import FleetRepository
 from tracker.repositories.organization import OrganizationRepository
 from tracker.repositories.run_hold import RunHoldRepository
+from tracker.repositories.wallet import WalletRepository
 from tracker.services import run_holds
 from tracker.secret_access import tenant_secret_prefix
 from tracker.services.run_holds import OrgRunsHeldError, ensure_not_held, stop_held_runs
@@ -272,6 +275,115 @@ class TestUsageExport:
             saved = session.exec(select(RunCharge.billed_usd).where(RunCharge.run_id == run)).all()
         assert saved == [Decimal("0.004")]
         assert first.orgs[0].total_usd == second.orgs[0].total_usd == Decimal("0.004")
+
+    @pytest.mark.description(
+        "Concurrent charge writes serialize cleanly, preserve unchanged rows, drop stale parts, and ignore older exports."
+    )
+    def test_replace_charges_handles_concurrency_and_updates(self, contact_org: Engine) -> None:
+        runs = [_run(contact_org, status=BenchmarkStatus.FINISHED) for _ in range(5)]
+        initial_time = NOW - timedelta(minutes=10)
+        later_time = NOW
+
+        with Session(contact_org) as session:
+            WalletRepository(session).replace_charges(
+                TEST_ORG_ID,
+                runs,
+                [
+                    RunCharge(
+                        run_id=run_id,
+                        part=part,
+                        org_id=TEST_ORG_ID,
+                        cost_usd=Decimal("1.00"),
+                        billed_usd=Decimal("1.05"),
+                        updated_at=initial_time,
+                    )
+                    for run_id in runs
+                    for part in ("sandboxes", "service")
+                ],
+                initial_time,
+            )
+
+        for iteration in range(10):
+            barrier = threading.Barrier(2)
+            amount = Decimal("1.00") + Decimal(iteration)
+
+            def write(worker: int) -> None:
+                charges = [
+                    RunCharge(
+                        run_id=run_id,
+                        part="sandboxes",
+                        org_id=TEST_ORG_ID,
+                        cost_usd=Decimal("1.00") if index == 0 else amount + Decimal(worker),
+                        billed_usd=Decimal("1.05") if index == 0 else (amount + Decimal(worker)) * Decimal("1.05"),
+                        updated_at=later_time,
+                    )
+                    for index, run_id in enumerate(runs)
+                ]
+                barrier.wait()
+                with Session(contact_org) as session:
+                    WalletRepository(session).replace_charges(TEST_ORG_ID, runs, charges, later_time)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(write, worker) for worker in range(2)]
+                for future in futures:
+                    future.result()
+
+        stale_time = later_time - timedelta(seconds=1)
+        with Session(contact_org) as session:
+            WalletRepository(session).replace_charges(
+                TEST_ORG_ID,
+                runs[1:],
+                [
+                    RunCharge(
+                        run_id=runs[1],
+                        part="sandboxes",
+                        org_id=TEST_ORG_ID,
+                        cost_usd=Decimal("0.01"),
+                        billed_usd=Decimal("0.01"),
+                        updated_at=stale_time,
+                    )
+                ],
+                stale_time,
+            )
+
+        with Session(contact_org) as session:
+            saved = session.exec(select(RunCharge).where(RunCharge.org_id == TEST_ORG_ID)).all()
+
+        assert {(row.run_id, row.part) for row in saved} == {(run_id, "sandboxes") for run_id in runs}
+        by_run = {row.run_id: row for row in saved}
+        assert by_run[runs[0]].updated_at == initial_time
+        assert all(by_run[run_id].updated_at == later_time for run_id in runs[1:])
+        assert by_run[runs[1]].cost_usd >= Decimal("10.00")
+
+    @pytest.mark.description(
+        "Saving charges skips runs deleted from `benchmark` without failing the rest of the batch."
+    )
+    def test_replace_charges_skips_deleted_benchmarks(self, contact_org: Engine) -> None:
+        surviving = _run(contact_org, status=BenchmarkStatus.FINISHED)
+        deleted = uuid4()
+
+        with Session(contact_org) as session:
+            WalletRepository(session).replace_charges(
+                TEST_ORG_ID,
+                [deleted, surviving],
+                [
+                    RunCharge(
+                        run_id=run_id,
+                        part="sandboxes",
+                        org_id=TEST_ORG_ID,
+                        cost_usd=Decimal("2.50"),
+                        billed_usd=Decimal("2.50"),
+                        updated_at=NOW,
+                    )
+                    for run_id in (deleted, surviving)
+                ],
+                NOW,
+            )
+
+        with Session(contact_org) as session:
+            saved = session.exec(select(RunCharge).where(RunCharge.org_id == TEST_ORG_ID)).all()
+
+        assert [(row.run_id, row.part, row.billed_usd) for row in saved] == [(surviving, "sandboxes", Decimal("2.50"))]
 
 
 class TestRunHolds:

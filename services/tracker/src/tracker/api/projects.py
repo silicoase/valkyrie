@@ -203,7 +203,10 @@ def _validate_org_project_metadata(org: Org, request: ProjectCreateRequest) -> N
     dependencies=[audited("project.create")],
     response_model=ProjectResponse,
     responses={
-        409: {"description": "The handle or the name is already taken"},
+        409: {
+            "model": ErrorMessage,
+            "description": "The handle or name is taken, or the project was created but its key request was rejected.",
+        },
         503: {
             "model": ErrorMessage,
             "description": "The project service could not save the project or file its key request. "
@@ -230,6 +233,11 @@ def create_project(
         if files_with_project_service:
             try:
                 file_initial_key_request(repository, project, request.budget, request.budget_reason, identity.email)
+            except ProjectLimitRequestDecidedError as error:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Project '{project.handle}' was created, but its Gateway key request was rejected: {error}",
+                ) from error
             except ProjectServiceUnavailableError as error:
                 raise HTTPException(
                     status_code=503,
@@ -323,7 +331,8 @@ def delete_project(
     dependencies=[audited("project.archive")],
     response_model=ProjectResponse,
     responses={404: {"description": "The project was not found"}},
-    description="Archive a project so new runs can't use it. Its runs and spend stay as they are, and unarchive brings it back.",
+    description="Archive a project so new runs can't use it. Archiving denies all pending limit and Gateway key "
+    "requests without changing previous decisions, runs, or spend.",
 )
 def archive_project(
     handle: str,
@@ -342,7 +351,8 @@ def archive_project(
     dependencies=[audited("project.unarchive")],
     response_model=ProjectResponse,
     responses={404: {"description": "The project was not found"}},
-    description="Let new runs use an archived project again. A project that is not archived is returned as it is.",
+    description="Let new runs use an archived project again without reopening denied requests. "
+    "A project that is not archived is returned as it is.",
 )
 def unarchive_project(
     handle: str,
@@ -721,7 +731,13 @@ def _limit_org(
     dependencies=[audited("project.request_limit")],
     status_code=201,
     response_model=LimitRequest,
-    responses={400: {"model": ErrorMessage, "description": "The login has no selected organization."}},
+    responses={
+        400: {"model": ErrorMessage, "description": "The login has no selected organization."},
+        409: {
+            "model": ErrorMessage,
+            "description": "The project is archived or the organization has reached its daily or pending request quota.",
+        },
+    },
     description="Request a new project limit. An org or platform admin decides unless the request raises an "
     "existing limit to $500 or less, which Projects approves automatically.",
 )
@@ -732,10 +748,9 @@ def file_limit_request(
     login: LoginIdentity = Depends(get_current_login),
     org: Org = Depends(member_org),
 ) -> LimitRequest:
-    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
     body = request.model_dump(mode="json") | {"requested_by_email": login.email}
     try:
-        return repository.limit_requests(project, "POST", body=body)
+        return repository.limit_requests(org.id, project_id, "POST", body=body)
     except ProjectLimitRequestNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ProjectLimitRequestDecidedError as error:
@@ -748,10 +763,13 @@ def file_limit_request(
     response_model=LimitRequest,
     responses={
         400: {"model": ErrorMessage, "description": "The login has no selected organization."},
-        409: {"model": ErrorMessage, "description": "The project requests no key from the project service."},
+        409: {
+            "model": ErrorMessage,
+            "description": "The project is archived, already has a key without an approved request, "
+            "or does not use project service keys.",
+        },
     },
-    description="File a project's Gateway key request with the project service again after it failed at create. "
-    "The project service returns the project's open request, so a retry makes no second request or key.",
+    description="File a Gateway key request or return the pending request or the approval for the current key.",
 )
 def file_key_request(
     project_id: UUID,
@@ -767,7 +785,7 @@ def file_key_request(
         )
     body = request.model_dump(mode="json") | {"requested_by_email": login.email}
     try:
-        return repository.limit_requests(project, "POST", body=body, kind="key")
+        return repository.limit_requests(project.org_id, project.id, "POST", body=body, kind="key")
     except ProjectLimitRequestNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ProjectLimitRequestDecidedError as error:
@@ -1257,9 +1275,8 @@ def _service_keys(
 def list_limit_requests(
     project_id: UUID, repository: ProjectRepositoryDependency, org: Org = Depends(member_or_platform_admin_org)
 ) -> list[LimitRequest]:
-    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
     try:
-        return repository.limit_requests(project, "GET")
+        return repository.limit_requests(org.id, project_id, "GET")
     except ProjectLimitRequestNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ProjectLimitRequestDecidedError as error:
@@ -1273,7 +1290,11 @@ def list_limit_requests(
     responses={
         400: {"model": ErrorMessage, "description": "The login has no selected organization."},
         403: {"model": ErrorMessage, "description": "The caller is not an admin of the org or a platform admin."},
-        409: {"model": ErrorMessage, "description": "The limit request is already decided."},
+        409: {
+            "model": ErrorMessage,
+            "description": "The request is decided, approval targets an archived project, "
+            "or the limit would not increase.",
+        },
     },
     description="Approve or deny a pending limit request as an admin of its org, or as a platform admin in any org named "
     "by the tenant header. An approval sets the project's limit.",
@@ -1295,7 +1316,11 @@ def decide_limit_request(
     responses={
         400: {"model": ErrorMessage, "description": "The login has no selected organization."},
         403: {"model": ErrorMessage, "description": "The caller is not a platform administrator."},
-        409: {"model": ErrorMessage, "description": "The request is decided or an initial limit cannot be set."},
+        409: {
+            "model": ErrorMessage,
+            "description": "The request is decided, approval targets an archived project, "
+            "or the initial limit cannot be set.",
+        },
     },
     description="Approve or deny a pending Gateway key request as a platform admin, in any org named by the tenant "
     "header. An approval can include a positive initial limit when the project has no limit.\n\n"
@@ -1328,9 +1353,8 @@ def _decide(
     body: dict[str, str | None],
     kind: RequestKind,
 ) -> LimitRequest:
-    project = _project_or_404(repository.get_by_id(org.id, project_id), project_id)
     try:
-        return repository.limit_requests(project, "POST", f"/{request_id}/{decision.value}", body, kind)
+        return repository.limit_requests(org.id, project_id, "POST", f"/{request_id}/{decision.value}", body, kind)
     except ProjectLimitRequestNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except ProjectLimitRequestDecidedError as error:

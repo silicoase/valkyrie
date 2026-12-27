@@ -768,6 +768,29 @@ class TestWarnings:
             else ()
         )
 
+    @pytest.mark.description("A Dockerfile whose final stage builds from an earlier stage warns for Daytona v2.")
+    @pytest.mark.parametrize(
+        ("dockerfile", "expected_warning"),
+        [
+            (
+                "FROM python:3.12 AS base\nFROM base\nWORKDIR /app\n",
+                "environment/Dockerfile: final stage builds FROM earlier stage 'base'; Daytona v2 requires a registry image in the final FROM",
+            ),
+            (
+                "FROM python:3.12 AS base\nFROM ubuntu:24.04\nCOPY --from=base /app /app\n",
+                None,
+            ),
+        ],
+        ids=["from-earlier-stage", "from-registry-image"],
+    )
+    def test_a_final_stage_from_an_earlier_stage_warns_for_daytona_v2(
+        self, tmp_path: Path, dockerfile: str, expected_warning: str | None
+    ) -> None:
+        report = validate_task(write_task(tmp_path, files={"environment/Dockerfile": dockerfile}))
+
+        assert report.ok
+        assert report.warnings == ((expected_warning,) if expected_warning else ())
+
 
 @pytest.mark.description("The schema version is kept as written, only a newer major version is worth a warning.")
 class TestSchemaVersion:

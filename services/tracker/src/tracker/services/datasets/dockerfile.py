@@ -43,6 +43,7 @@ class DockerfileStage:
     user: str | None = None
     env: dict[str, str] = field(default_factory=dict[str, str])
     args: dict[str, str | None] = field(default_factory=dict[str, str | None])
+    from_stage: str | None = None
 
     def scope(self, budget: _ExpansionBudget) -> dict[str, str | None]:
         budget.consume_bindings(len(self.args) + len(self.env))
@@ -205,7 +206,13 @@ def _from_stage(
     if parent:
         budget.consume_bindings(len(parent.args) + len(parent.env))
         stage = DockerfileStage(
-            parent.base, parent.workdir, parent.workdir_known, parent.user, dict(parent.env), dict(parent.args)
+            parent.base,
+            parent.workdir,
+            parent.workdir_known,
+            parent.user,
+            dict(parent.env),
+            dict(parent.args),
+            from_stage=image,
         )
     else:
         stage = DockerfileStage(image or None, workdir_known=False)

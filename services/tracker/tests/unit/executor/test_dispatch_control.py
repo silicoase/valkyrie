@@ -26,7 +26,7 @@ from tracker.database.models import (
     ExecutorRelease,
     Task,
 )
-from tracker.domain import BenchmarkStatus, ExecutorDispatchKind, FailureCategory, TaskStatus
+from tracker.domain import BenchmarkStatus, CleanStopReason, ExecutorDispatchKind, FailureCategory, TaskStatus
 from tracker.executor import control_dispatch
 from tracker.executor.control_protocol import (
     AckDispatchRequest,
@@ -1047,6 +1047,7 @@ def test_terminalize_active_dispatches_preserves_selected_finalizer(
         database_session,
         example_benchmark_object.id,
         except_dispatch_id=finalizer.id,
+        failure_reason=CleanStopReason.RUN_FINALIZED,
     )
     database_session.commit()
     database_session.refresh(finalizer)
@@ -1582,6 +1583,44 @@ def test_finish_does_not_revive_a_dispatch_recovery_already_failed(
     assert finished.finished is False
     assert dispatch.status == ExecutorDispatchStatus.FAILED
     assert example_benchmark_object.status == BenchmarkStatus.ERROR
+
+
+@pytest.mark.usefixtures("local_payload_key")
+@pytest.mark.parametrize(
+    ("failure_reason", "expected_finished"),
+    [
+        (CleanStopReason.FORCE_STOPPED, True),
+        (CleanStopReason.RUN_FINALIZED, True),
+        (CleanStopReason.SUPERSEDED, True),
+        (CleanStopReason.MAINTENANCE, True),
+        (None, False),
+    ],
+)
+@pytest.mark.description(
+    "Control finish accepts dispatches terminalized by run stop, finalization, superseding, or maintenance."
+)
+def test_finish_accepts_cleanly_terminalized_dispatch_reasons(
+    control_postgres_session: Session,
+    example_benchmark_object: Benchmark,
+    failure_reason: CleanStopReason | None,
+    expected_finished: bool,
+) -> None:
+    database_session = control_postgres_session
+    _, dispatch = _queue_claimable_dispatch(database_session, example_benchmark_object)
+    assert _claim_dispatch(database_session, dispatch).claimed
+    if failure_reason is None:
+        dispatch.status = ExecutorDispatchStatus.FAILED
+        database_session.add(dispatch)
+    else:
+        terminalize_active_dispatches(database_session, example_benchmark_object.id, failure_reason=failure_reason)
+    database_session.commit()
+
+    finished = _finish_dispatch(database_session, dispatch, succeeded=True)
+
+    database_session.refresh(dispatch)
+    assert finished.finished is expected_finished
+    assert dispatch.status == ExecutorDispatchStatus.FAILED
+    assert dispatch.failure_reason == failure_reason
 
 
 @pytest.mark.description("Exact agent requires capable executor.")

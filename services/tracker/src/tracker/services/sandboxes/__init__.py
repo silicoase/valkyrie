@@ -6,6 +6,7 @@ from uuid import UUID
 import sentry_sdk
 from benchmark_service import (
     Sandbox,
+    SandboxAccountRejectedError,
     SandboxNotFoundError,
     SandboxProvider,
     SandboxQuery,
@@ -23,6 +24,7 @@ from tracker.database.session import database_call, engine
 from tracker.logging import get_logger
 from tracker.repositories.cost import CostRepository
 from tracker.runtime.services import RuntimeServices
+from tracker.secret_access import runs_on_own_sandbox_account
 from tracker.sandbox import MODAL_ATTEMPT_TAG, delete_sandbox, terminate_daytona_v2_sandbox
 
 logger = get_logger(__name__)
@@ -40,6 +42,17 @@ FORCE_STOP_DELETE_ATTEMPTS = 3
 
 
 FORCE_STOP_RETRY_DELAY_S = 1.0
+
+
+def rejected_by_own_account(error: BaseException, benchmark_row: Benchmark, org: Org) -> bool:
+    return isinstance(error, SandboxAccountRejectedError) and runs_on_own_sandbox_account(
+        {
+            "sandbox_provider_secret_name": benchmark_row.arguments.sandbox_provider_secret_name,
+            "uses_default_sandbox_provider": benchmark_row.arguments.uses_default_sandbox_provider,
+        },
+        org_id=org.id,
+        org_name=org.name,
+    )
 
 
 async def stop_sandbox(sandbox: Sandbox, provider: SandboxProvider, org: Org, *, strict: bool = False) -> None:
@@ -70,6 +83,8 @@ async def _stop_sandbox(
             if await delete():
                 return
             error = None
+        except SandboxAccountRejectedError:
+            raise
         except Exception as exc:
             error = exc
     logger.error(
@@ -87,6 +102,12 @@ async def _stop_sandbox(
         sentry_sdk.capture_message(f"Force stop could not delete sandbox {sandbox_id}", level="error")
     if strict:
         raise ForceStopError("Unable to send force-stop signal")
+
+
+def _raise_account_rejection(results: Collection[object]) -> None:
+    for result in results:
+        if isinstance(result, SandboxAccountRejectedError):
+            raise result
 
 
 def stop_labels(
@@ -189,6 +210,8 @@ async def lookup_sandboxes(
                 return await provider.get_sandbox(sandbox_id)
             except SandboxNotFoundError:
                 return None
+            except SandboxAccountRejectedError:
+                raise
             except Exception:
                 if strict:
                     raise
@@ -303,6 +326,7 @@ async def _terminate_daytona_v2_sandboxes(
         *(terminate(sandbox_id) for sandbox_id in recorded | listed.keys()),
         return_exceptions=True,
     )
+    _raise_account_rejection(results)
     if any(isinstance(result, BaseException) for result in results):
         raise ForceStopError("Unable to send force-stop signals")
 
@@ -331,6 +355,8 @@ async def force_stop_sandboxes(
                     for labels in stop_labels(benchmark_row, task_ids):
                         try:
                             await provider.delete_sandboxes(labels)
+                        except SandboxAccountRejectedError:
+                            raise
                         except Exception:
                             logger.exception("Force stop label delete failed for benchmark %s", benchmark_row.id)
                 sandboxes = []
@@ -339,6 +365,8 @@ async def force_stop_sandboxes(
                         benchmark_row, provider, task_ids=task_ids, attempts=attempts
                     ):
                         sandboxes.append(sandbox)
+                except SandboxAccountRejectedError:
+                    raise
                 except Exception:
                     if task_ids or attempts is not None:
                         raise
@@ -366,21 +394,26 @@ async def force_stop_sandboxes(
                         {s.id for s in sandboxes},
                         attempt_ids=list(attempts.values()) if attempts is not None else None,
                     )
+            results = await asyncio.gather(
+                *(stop_sandbox(sandbox, provider, org, strict=strict) for sandbox in sandboxes),
+                return_exceptions=True,
+            )
+            _raise_account_rejection(results)
             if strict:
-                results = await asyncio.gather(
-                    *(stop_sandbox(sandbox, provider, org, strict=True) for sandbox in sandboxes),
-                    return_exceptions=True,
-                )
                 if any(isinstance(result, BaseException) for result in results):
                     raise ForceStopError("Unable to send force-stop signals")
                 if attempts is not None:
                     await asyncio.gather(
                         *(confirm_sandbox_stopped(sandbox, provider, config.type) for sandbox in sandboxes)
                     )
-            else:
-                await asyncio.gather(*(stop_sandbox(sandbox, provider, org) for sandbox in sandboxes))
     except SandboxNotObserved:
         raise
+    except SandboxAccountRejectedError as error:
+        logger.warning("The sandbox account rejected force stop for benchmark %s: %s", benchmark_row.id, error)
+        if not rejected_by_own_account(error, benchmark_row, org):
+            sentry_sdk.capture_exception(error)
+        if strict:
+            raise
     except Exception:
         logger.exception("Unable to send force-stop signals for benchmark %s", benchmark_row.id)
         if strict:

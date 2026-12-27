@@ -11,6 +11,7 @@ from tracker.executor.control_queue import queue_pool_lock_id
 
 _TASK_EVALUATION_LOCK_SCOPE = "task-evaluation"
 _TASK_BUILD_LOCK_SCOPE = "task-build"
+_RUN_CHARGE_LOCK_SCOPE = "run-charge"
 _SANDBOX_COST_SWEEP_LOCK_RESOURCE_ID = "sandbox-cost-sweep"
 _PERSONAL_KEY_SWEEP_LOCK_RESOURCE_ID = "personal-key-sweep"
 _SANDBOX_CHECKPOINT_SWEEP_LOCK_RESOURCE_ID = "sandbox-checkpoint-sweep"
@@ -32,6 +33,10 @@ def task_evaluation_lock_resource_id(task_row_id: UUID) -> str:
 
 def task_build_lock_resource_id(task_row_id: UUID) -> str:
     return f"{_TASK_BUILD_LOCK_SCOPE}:{task_row_id}"
+
+
+def run_charge_lock_resource_id(org_id: UUID) -> str:
+    return f"{_RUN_CHARGE_LOCK_SCOPE}:{org_id}"
 
 
 class QueuePoolAdvisoryLock:
@@ -61,6 +66,12 @@ class PostgresAdvisoryLock:
         if self._connection is None:
             raise RuntimeError("PostgreSQL advisory lock is not held")
         return self._connection
+
+    def discard_invalidated_connection(self) -> None:
+        connection = self.connection
+        if connection.invalidated:
+            self._connection = None
+            connection.close()
 
     async def __aenter__(self) -> bool:
         return await self.acquire()

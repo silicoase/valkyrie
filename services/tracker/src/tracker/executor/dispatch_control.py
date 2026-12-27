@@ -25,7 +25,7 @@ from tracker.database.models import (
     ExecutorRelease,
     Task,
 )
-from tracker.domain import BenchmarkStatus, ExecutorDispatchKind, FailureCategory, TaskStatus
+from tracker.domain import BenchmarkStatus, CleanStopReason, ExecutorDispatchKind, FailureCategory, TaskStatus
 from tracker.exceptions import ExecutionAuthorityRevoked, TrackerServiceError
 from tracker.executor.control_queue import is_reserved_queue_pool_id, reserved_queue_pool_id, task_attempt_id
 from tracker.executor.release_control import (
@@ -166,7 +166,7 @@ def admit_recovery_dispatch(
     if pre_action_status != BenchmarkStatus.IN_PROGRESS:
         benchmark.current_execution_release_id = release.id
         benchmark.finished_at = None
-        terminalize_active_dispatches(session, benchmark.id)
+        terminalize_active_dispatches(session, benchmark.id, failure_reason=CleanStopReason.SUPERSEDED)
 
     dispatch = create_executor_dispatch(
         benchmark.id,
@@ -185,9 +185,13 @@ def terminalize_active_dispatches(
     benchmark_id: UUID,
     *,
     except_dispatch_id: UUID | None = None,
+    failure_reason: CleanStopReason,
 ) -> list[str]:
     return ExecutorDispatchRepository(session).terminalize_active(
-        benchmark_id, datetime.now(ZoneInfo("UTC")), except_dispatch_id=except_dispatch_id
+        benchmark_id,
+        datetime.now(ZoneInfo("UTC")),
+        except_dispatch_id=except_dispatch_id,
+        failure_reason=failure_reason,
     )
 
 

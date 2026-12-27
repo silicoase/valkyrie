@@ -15,6 +15,7 @@ from benchmark_service import (
     ComposeSource,
     DockerfileSource,
     ImageSource,
+    RegistryAuth,
     Resources,
     SandboxCreateRequest,
     SandboxProvider,
@@ -24,6 +25,7 @@ from benchmark_service import (
 )
 from benchmark_service.sandbox import SandboxProviderConfig
 from benchmark_service.sandbox.command_env import CommandEnvSandbox
+from benchmark_service.sandbox.local.docker import DockerRootImageSource, DockerSandboxProvider
 from benchmark_service.remote_grading import RemoteGradingAuthorization
 from benchmark_service.sandbox.types import Sandbox, SandboxSource
 from benchmark_service.schemas import (
@@ -41,7 +43,7 @@ from benchmark_service.schemas import (
 
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY, MODEL_GATEWAY_URL
 from tracker.services.datasets.compose import start_compose_runtime
-from tracker.services.datasets.config import MAIN_SERVICE, StepConfig, TaskConfig, VerifierConfig
+from tracker.services.datasets.config import MAIN_SERVICE, EnvironmentConfig, StepConfig, TaskConfig, VerifierConfig
 from tracker.services.datasets.artifacts import (
     CONVENTION_ARTIFACT,
     SAVED_ARTIFACTS_RUN,
@@ -53,7 +55,7 @@ from tracker.services.datasets.artifacts import (
     stage_artifacts,
     upload_artifacts,
 )
-from tracker.services.datasets.env import SecretReader, resolve_env
+from tracker.services.datasets.env import SecretReader, resolve_env, resolve_registry_auth_for_image
 from tracker.services.datasets.folder import (
     ENVIRONMENT_DIR,
     INSTRUCTION_FILE,
@@ -95,6 +97,7 @@ from tracker.services.datasets.separate_verifier import (
     grade_separately,
     verifier_environment,
     verifier_kind,
+    verifier_layer,
     verifier_request,
 )
 from tracker.services.datasets.source import ArchiveSource, LocalFolderSource, TaskSource
@@ -145,6 +148,7 @@ class ResolvedStep(NamedTuple):
     verifier_env: dict[str, str]
     verifier_sandbox_env: dict[str, str]
     verifier: VerifierConfig
+    verifier_registry_auth: RegistryAuth | None = None
 
 
 class ResolvedTask(NamedTuple):
@@ -157,6 +161,14 @@ class ResolvedTask(NamedTuple):
     steps: dict[str, ResolvedStep]
     verifier: VerifierConfig
     verifier_image: SandboxCreateRequest | None
+    verifier_registry_auth: RegistryAuth | None = None
+
+
+class _RegradeCheck(NamedTuple):
+    task_id: str
+    verifier: VerifierConfig
+    image_environment: EnvironmentConfig | None
+    inherited_image: tuple[str, str | None] | None
 
 
 class DatasetTaskService:
@@ -168,6 +180,8 @@ class DatasetTaskService:
         *,
         regrade_only: bool = False,
         restrict_snapshots: bool = False,
+        auto_registry_auth: bool = False,
+        local_docker: DockerSandboxProvider | None = None,
     ) -> None:
         self._sandbox_providers = SandboxProviders()
         self.source = source
@@ -175,6 +189,8 @@ class DatasetTaskService:
         self._artifact_sink = artifact_sink
         self._regrade_only = regrade_only
         self._restrict_snapshots = restrict_snapshots
+        self._auto_registry_auth = auto_registry_auth
+        self._local_docker = local_docker
         self._tasks: dict[str, ResolvedTask] = {}
         self._image_configs: dict[str, ImageConfig] = {}
         self._image_config_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -259,46 +275,80 @@ class DatasetTaskService:
                     if sandbox_kind(task_dir, config) in (SandboxKind.DOCKERFILE, SandboxKind.COMPOSE):
                         build_dir = await pending.enter_async_context(self.source.open_task(task_id, [ENVIRONMENT_DIR]))
                     response = retrieve_task_response(build_dir, config)
-                    if isinstance(response.source, (ImageSource, DockerfileSource)) and (
-                        user := await self._image_user(task_id, response.source)
-                    ):
-                        response = with_image_user(
-                            response,
-                            user,
-                            root_source(
-                                response.source,
-                                Path(pending.enter_context(tempfile.TemporaryDirectory())),
-                                config.environment.build_timeout_sec,
-                            ),
-                        )
                     env, secret_env = await resolve_env(
                         {} if self._regrade_only else response.env,
                         self._read_secret,
                         f"Task {task_id!r} [environment].env",
                     )
-                    verifier_env, sandbox_env, secret_values = await self._resolve_grader(
-                        f"Task {task_id!r}", config.verifier
+                    verifier_source_kind, verifier_layer_environment = verifier_layer(
+                        [(config.verifier.environment, task_dir / TESTS_PART)]
+                    )
+                    verifier_env, sandbox_env, verifier_registry_auth, secret_values = await self._resolve_grader(
+                        f"Task {task_id!r}",
+                        config.verifier,
+                        (
+                            verifier_layer_environment
+                            if not config.steps and verifier_source_kind == VerifierKind.IMAGE
+                            else None
+                        ),
                     )
                     secret_values.extend(env[name] for name in secret_env)
+                    source = response.source
+                    uses_agent_source = not self._regrade_only or (
+                        config.verifier.is_separate and not config.steps and verifier_source_kind == VerifierKind.AGENT
+                    )
+                    if uses_agent_source and isinstance(source, ImageSource):
+                        registry_auth = await self._resolve_agent_registry(
+                            task_id, source.image, config.environment.registry_secret
+                        )
+                        if registry_auth is not None:
+                            source = source.model_copy(update={"registry_auth": registry_auth})
+                            if registry_auth.password:
+                                secret_values.append(registry_auth.password)
+                    if (
+                        uses_agent_source
+                        and isinstance(source, (ImageSource, DockerfileSource))
+                        and (user := await self._image_user(task_id, source))
+                    ):
+                        if local := self._authenticated_local_image(source):
+                            _, image = local
+                            source = DockerRootImageSource(image=image.image, registry_auth=image.registry_auth)
+                        else:
+                            source = root_source(
+                                source,
+                                Path(pending.enter_context(tempfile.TemporaryDirectory())),
+                                config.environment.build_timeout_sec,
+                            )
+                        response = with_image_user(response, user, source)
                     steps: dict[str, ResolvedStep] = {}
                     for step in [] if self._regrade_only else config.steps:
                         verifier = step_verifier(config, step)
-                        step_env, step_sandbox_env, step_secrets = await self._resolve_grader(
-                            f"Task {task_id!r} step {step.name!r}", verifier
+                        kind, layer_environment = verifier_layer(step_layers(config, step, task_dir))
+                        step_env, step_sandbox_env, step_registry_auth, step_secrets = await self._resolve_grader(
+                            f"Task {task_id!r} step {step.name!r}",
+                            verifier,
+                            layer_environment if verifier.is_separate and kind == VerifierKind.IMAGE else None,
                         )
                         instruction = read_instruction(step_dir(task_dir, step) / INSTRUCTION_FILE)
-                        steps[step.name] = ResolvedStep(instruction, step_env, step_sandbox_env, verifier)
+                        steps[step.name] = ResolvedStep(
+                            instruction, step_env, step_sandbox_env, verifier, step_registry_auth
+                        )
                         secret_values.extend(step_secrets)
                     instruction_path = task_dir / INSTRUCTION_FILE
                     verifier_image = None
                     if config.verifier.is_separate and not config.steps:
                         verifier = verifier_environment(
-                            task_id, task_dir / TESTS_PART, config, response.source, response.compose
+                            task_id, task_dir / TESTS_PART, config, source, response.compose
                         )
-                        if verifier.source is not response.source:
-                            verifier_image = verifier_request(task_id, config, verifier.source, sandbox_env, {})
+                        verifier_source = verifier.source
+                        if verifier_registry_auth is not None and isinstance(verifier_source, ImageSource):
+                            verifier_source = verifier_source.model_copy(
+                                update={"registry_auth": verifier_registry_auth}
+                            )
+                        if verifier_source is not source:
+                            verifier_image = verifier_request(task_id, config, verifier_source, sandbox_env, {})
                     self._tasks[task_id] = ResolvedTask(
-                        response.model_copy(update={"env": env, "secret_env": secret_env}),
+                        response.model_copy(update={"source": source, "env": env, "secret_env": secret_env}),
                         read_instruction(instruction_path) if instruction_path.is_file() else "",
                         verifier_env,
                         sandbox_env,
@@ -307,37 +357,66 @@ class DatasetTaskService:
                         steps,
                         config.verifier,
                         verifier_image,
+                        verifier_registry_auth,
                     )
                     self._build_contexts.push_async_exit(pending.pop_all())
         return self._tasks[task_id]
 
+    async def _resolve_agent_registry(self, task_id: str, image: str, secret: str | None) -> RegistryAuth | None:
+        return await resolve_registry_auth_for_image(
+            secret,
+            image,
+            self._read_secret,
+            f"Task {task_id!r} [environment].registry_secret",
+            allow_implicit=self._auto_registry_auth,
+        )
+
     async def _resolve_grader(
-        self, scope: str, grader: VerifierConfig
-    ) -> tuple[dict[str, str], dict[str, str], list[str]]:
+        self, scope: str, grader: VerifierConfig, registry_environment: EnvironmentConfig | None
+    ) -> tuple[dict[str, str], dict[str, str], RegistryAuth | None, list[str]]:
         env, from_secrets = await resolve_env(grader.env, self._read_secret, f"{scope} [verifier].env")
         sandbox_env, sandbox_secrets = await resolve_env(
             grader.environment.env if grader.environment else {},
             self._read_secret,
             f"{scope} [verifier.environment].env",
         )
-        return (
-            env,
-            sandbox_env,
-            [*(env[name] for name in from_secrets), *(sandbox_env[name] for name in sandbox_secrets)],
-        )
+        secrets = [*(env[name] for name in from_secrets), *(sandbox_env[name] for name in sandbox_secrets)]
+        registry_auth = None
+        if registry_environment is not None and registry_environment.docker_image is not None:
+            registry_auth = await resolve_registry_auth_for_image(
+                registry_environment.registry_secret,
+                registry_environment.docker_image,
+                self._read_secret,
+                f"{scope} [verifier.environment].registry_secret",
+                allow_implicit=self._auto_registry_auth,
+            )
+            if registry_auth is not None and registry_auth.password:
+                secrets.append(registry_auth.password)
+        return env, sandbox_env, registry_auth, secrets
 
     async def regrade_requirements(self, task_ids: list[str]) -> bool:
         incompatible: list[str] = []
         checked: set[bytes] = set()
+        checked_agent_images: set[tuple[str, str | None]] = set()
 
-        async def check(task_id: str) -> VerifierConfig | str:
+        async def check(task_id: str) -> _RegradeCheck | str:
             async with self.source.open_task(task_id) as task_dir:
                 config = self._config(task_id, task_dir)
                 try:
                     _check_regradable(task_id, config, lambda: retrieve_task_response(task_dir, config).cwd_from_image)
                 except InvalidTaskError as error:
                     return str(error)
-                return config.verifier
+                kind, environment = verifier_layer([(config.verifier.environment, task_dir / TESTS_PART)])
+                inherited_image = (
+                    (config.environment.docker_image, config.environment.registry_secret)
+                    if kind == VerifierKind.AGENT
+                    and config.environment.docker_image is not None
+                    and sandbox_kind(task_dir, config) == SandboxKind.IMAGE
+                    else None
+                )
+                return _RegradeCheck(
+                    task_id, config.verifier, environment if kind == VerifierKind.IMAGE else None, inherited_image
+                )
 
         async def check_batch(batch: tuple[str, ...]) -> bool:
             try:
@@ -348,22 +427,29 @@ class DatasetTaskService:
                 if isinstance(error, (DockerfileLimitError, UnsafeArchiveError)):
                     raise InvalidTaskError(str(error)) from error
                 raise error from None
-            verifiers: list[tuple[str, VerifierConfig]] = []
-            for task_id, task in zip(batch, checks, strict=True):
+            verifiers: list[_RegradeCheck] = []
+            for task in checks:
                 result = task.result()
                 if isinstance(result, str):
                     incompatible.append(result)
                 else:
-                    verifiers.append((task_id, result))
+                    verifiers.append(result)
             if incompatible:
                 return False
             needs_gateway = False
-            for task_id, verifier in verifiers:
-                needs_gateway |= bool(verifier.models)
-                settings = sha256(verifier.model_dump_json(include={"env", "environment"}).encode()).digest()
+            for item in verifiers:
+                needs_gateway |= bool(item.verifier.models)
+                settings = sha256(
+                    item.verifier.model_dump_json(include={"env", "environment"}).encode()
+                ).digest() + bytes([item.image_environment is not None])
                 if settings not in checked:
-                    await self._resolve_grader(f"Task {task_id!r}", verifier)
+                    await self._resolve_grader(f"Task {item.task_id!r}", item.verifier, item.image_environment)
                     checked.add(settings)
+                if (
+                    inherited_image := item.inherited_image
+                ) is not None and inherited_image not in checked_agent_images:
+                    await self._resolve_agent_registry(item.task_id, *inherited_image)
+                    checked_agent_images.add(inherited_image)
             return needs_gateway
 
         needs_gateway = False
@@ -416,6 +502,7 @@ class DatasetTaskService:
                 task.response.image_user,
                 self._image_workdir,
                 artifact_sink=self._artifact_sink,
+                verifier_registry_auth=task.verifier_registry_auth,
             )
 
     def get_sandbox_provider(self, provider: SandboxProviderConfig) -> SandboxProvider:
@@ -550,17 +637,28 @@ class DatasetTaskService:
         config = await self._image_config(image)
         return config.workdir if config is not None else None
 
+    def _authenticated_local_image(
+        self, source: ImageSource | DockerfileSource
+    ) -> tuple[DockerSandboxProvider, ImageSource] | None:
+        if self._local_docker is not None and isinstance(source, ImageSource) and source.registry_auth is not None:
+            return self._local_docker, source
+        return None
+
     async def _image_user(self, task_id: str, source: ImageSource | DockerfileSource) -> str | None:
-        if isinstance(source, DockerfileSource):
-            stage = final_stage(Path(source.dockerfile))
-            declared, image = stage.user, stage.base
+        if local := self._authenticated_local_image(source):
+            docker, image_source = local
+            declared = await docker.image_user(image_source)
         else:
-            declared, image = None, source.image
-        if declared is None:
-            config = await self._image_config(image)
-            if config is None:
-                return None
-            declared = config.user
+            if isinstance(source, DockerfileSource):
+                stage = final_stage(Path(source.dockerfile))
+                declared, image = stage.user, stage.base
+            else:
+                declared, image = None, source.image
+            if declared is None:
+                config = await self._image_config(image)
+                if config is None:
+                    return None
+                declared = config.user
         try:
             return non_root_user(declared)
         except ValueError as error:
@@ -660,6 +758,7 @@ class DatasetTaskService:
                         reset_tests=True,
                         layers=step_layers(config, step, task_dir),
                         gateway=grading_gateway,
+                        verifier_registry_auth=resolved.verifier_registry_auth,
                     )
                 except VerifierResultError as error:
                     return StepOutcome(step.name, None, problem=str(error))
@@ -739,6 +838,7 @@ class DatasetTaskService:
                 on_message,
                 on_sandbox_created,
                 gateway=grading_gateway,
+                verifier_registry_auth=task.verifier_registry_auth,
             )
 
     async def _grade(
@@ -758,6 +858,7 @@ class DatasetTaskService:
         reset_tests: bool = False,
         layers: Layers | None = None,
         gateway: ScopedGateway | None = None,
+        verifier_registry_auth: RegistryAuth | None = None,
     ) -> dict[str, Any]:
         def say(message: str) -> None:
             if on_message is not None:
@@ -822,6 +923,7 @@ class DatasetTaskService:
                 self._image_workdir,
                 artifact_sink=self._artifact_sink,
                 artifact_folder=folder,
+                verifier_registry_auth=verifier_registry_auth,
             )
         finally:
             await discard_staged(services, staged)
@@ -927,10 +1029,17 @@ def dataset_service(
     *,
     regrade_only: bool = False,
     restrict_snapshots: bool = False,
+    auto_registry_auth: bool = False,
+    local_docker: DockerSandboxProvider | None = None,
 ) -> DatasetTaskService:
     if isinstance(ref, LocalDataset):
         return DatasetTaskService(
-            LocalFolderSource(Path(ref.path)), read_secret, artifact_sink, regrade_only=regrade_only
+            LocalFolderSource(Path(ref.path)),
+            read_secret,
+            artifact_sink,
+            regrade_only=regrade_only,
+            auto_registry_auth=auto_registry_auth,
+            local_docker=local_docker,
         )
     if ref.dataset_id is None or tasks is None:
         raise ValueError(f"The dataset {ref.benchmark}/{ref.dataset} has not been resolved to a version")
@@ -940,4 +1049,6 @@ def dataset_service(
         artifact_sink,
         regrade_only=regrade_only,
         restrict_snapshots=restrict_snapshots,
+        auto_registry_auth=auto_registry_auth,
+        local_docker=local_docker,
     )

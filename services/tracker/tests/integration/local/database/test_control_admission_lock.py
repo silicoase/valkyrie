@@ -115,8 +115,8 @@ def test_invalid_invocations_do_not_wait_on_control_locks(
         BenchmarkRepository(writer).lock_by_id(UUID(other_run_id))
         ExecutorDispatchRepository(writer).lock(UUID(dispatch_id))
         try:
-            for ref in [(run_id, dispatch_id, "wrong"), (other_run_id, dispatch_id, key)]:
-                assert pool.submit(_call, control_client, ref, operation).result(timeout=5) == 403
+            for ref, status in [((run_id, dispatch_id, "wrong"), 409), ((other_run_id, dispatch_id, key), 403)]:
+                assert pool.submit(_call, control_client, ref, operation).result(timeout=5) == status
         finally:
             writer.rollback()
 
@@ -164,7 +164,7 @@ def test_dispatch_key_is_rechecked_after_admission(
             dispatch.invocation_key_digest = None
         finally:
             writer.commit()
-        assert call.result(timeout=5) == 403
+        assert call.result(timeout=5) == 409
 
 
 @pytest.mark.description("A busy dispatch reveals no status to a key replaced while renewal waits for admission.")
@@ -187,7 +187,7 @@ def test_renewal_rechecks_replaced_key_when_dispatch_is_locked(
             postgres_session.commit()
             repository.lock(dispatch.id)
             writer.commit()
-            assert call.result(timeout=5) == 403
+            assert call.result(timeout=5) == 409
         finally:
             writer.rollback()
             postgres_session.rollback()

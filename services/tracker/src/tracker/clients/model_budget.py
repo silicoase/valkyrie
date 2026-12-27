@@ -82,7 +82,7 @@ def lookup_policy(model_key: str, *, run_ids: tuple[UUID, ...] = ()) -> PolicyRe
         f"{BUDGET_URL}/v1/policies/resolve",
         headers={"Authorization": f"Bearer {BUDGET_SERVICE_TOKEN}", "X-Model-Budget-Tracker-Id": TRACKER_ID},
         json=request.model_dump(mode="json", exclude_defaults=True),
-        timeout=2.0,
+        timeout=7.5,
     )
     response.raise_for_status()
     return PolicyResolution.model_validate_json(response.content)

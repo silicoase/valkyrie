@@ -12,7 +12,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeAliasType, cast
 from uuid import UUID, uuid4, uuid5
 
-from benchmark_service import SandboxSource
+from benchmark_service import ImageSource, SandboxSource
 from benchmark_service.client import BenchmarkServiceClient
 from benchmark_service.schemas import DatasetVersion
 from pydantic.json_schema import SkipJsonSchema
@@ -332,6 +332,13 @@ class ActiveNativeOutput(BaseModel):
     sandbox_id: str
     runtime_source: SandboxSource
     output_path: str
+
+    @field_validator("runtime_source")
+    @classmethod
+    def _strip_registry_auth(cls, value: SandboxSource) -> SandboxSource:
+        if isinstance(value, ImageSource) and value.registry_auth is not None:
+            return value.model_copy(update={"registry_auth": None})
+        return value
 
     @property
     def generation(self) -> str:

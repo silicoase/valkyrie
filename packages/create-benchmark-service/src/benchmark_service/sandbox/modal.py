@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator, Awaitable, Coroutine, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
-from modal import App, Client, Image, Volume
+from modal import App, Client, Image, Secret, Volume
 from modal import Sandbox as ModalSdkSandbox
 from modal.exception import AuthError as ModalAuthError
 from modal.exception import ConflictError as ModalConflictError
@@ -28,6 +28,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fi
 
 from benchmark_service.sandbox.egress import UNMATCHABLE_DOMAINS, resolve_allowed_addresses
 from benchmark_service.sandbox.gpu import modal_gpu_type
+from benchmark_service.sandbox.registry import image_registry_host, registry_hosts_match
 from benchmark_service.sandbox.types import (
     ProviderConfig,
     DockerfileSource,
@@ -38,6 +39,7 @@ from benchmark_service.sandbox.types import (
     MissingSandboxConfigError,
     Sandbox,
     SandboxBuildError,
+    SandboxCapabilities,
     SandboxCommandError,
     SandboxConnectionError,
     SandboxAccountRejectedError,
@@ -493,10 +495,27 @@ class ModalSandboxProvider(SandboxProvider):
         return resolved
 
     def _resolve_image(self, source: SandboxSource, client: Client) -> Image:
-        # A snapshot is a Modal filesystem snapshot, referenced by its Image id.
         match source:
-            case ImageSource(image=image):
-                return Image.from_registry(image)  # pyright: ignore[reportUnknownMemberType]
+            case ImageSource(image=image, registry_auth=registry_auth):
+                if registry_auth is None:
+                    return Image.from_registry(image)  # pyright: ignore[reportUnknownMemberType]
+                if not registry_hosts_match(image_registry_host(image), registry_auth.registry):
+                    raise UnsupportedSandboxConfigError(
+                        "Modal registry credentials must match the image's registry host"
+                    )
+                if registry_auth.kind == "ecr_role" or registry_auth.password is None:
+                    raise UnsupportedSandboxConfigError(
+                        "Modal private registry pulls require username and password credentials"
+                    )
+                return Image.from_registry(  # pyright: ignore[reportUnknownMemberType]
+                    image,
+                    secret=Secret.from_dict(
+                        {
+                            "REGISTRY_USERNAME": registry_auth.username,
+                            "REGISTRY_PASSWORD": registry_auth.password,
+                        }
+                    ),
+                )
             case SnapshotSource(snapshot=snapshot):
                 return Image.from_id(snapshot, client=client)
             case DockerfileSource(dockerfile=dockerfile):
@@ -512,6 +531,10 @@ class ModalSandboxProvider(SandboxProvider):
             return await cast(Any, sandbox.get_tags).aio()
         except _PROVIDER_ERRORS as exc:
             raise _sandbox_error(exc) from exc
+
+    @property
+    def capabilities(self) -> SandboxCapabilities:
+        return SandboxCapabilities(private_registries=True)
 
     def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
         runtime = "gvisor" if resources.gpu else self._config.runtime

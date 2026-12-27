@@ -18,7 +18,7 @@ class _ValkyrieCLI(LazyGroup):
     def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
         sections = {
             "Runs": ("run", "group", "agent", "dataset", "benchmark"),
-            "Organization": ("project", "secret", "provider", "org", "queue"),
+            "Organization": ("project", "secret", "registry", "provider", "org", "queue"),
             "Account": ("profile", "tracker", "login", "logout", "whoami", "token"),
             "Browse": ("tui", "completion"),
         }
@@ -111,6 +111,10 @@ def _version(ctx: click.Context, param: click.Parameter, value: bool) -> None:
         "queue": ("valkyrie.cli.queue:queue", "Inspect your organization's sandbox scheduler."),
         "project": ("valkyrie.cli.project:project", "Manage the projects runs are started in."),
         "secret": ("valkyrie.cli.secret:secret", "Store secrets that your runs reference."),
+        "registry": (
+            "valkyrie.cli.registry:registry",
+            "Manage container registry credentials for private task images.",
+        ),
         "provider": (
             "valkyrie.cli.provider:provider",
             "Configure sandbox providers.",

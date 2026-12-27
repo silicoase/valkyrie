@@ -8,6 +8,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager
 from functools import partial
 from typing import Any, TypeVar, cast
 
@@ -141,6 +142,7 @@ _retry_http = retry(
 
 
 _RecoveryResult = TypeVar("_RecoveryResult")
+_Body = TypeVar("_Body", bound=BaseModel)
 
 
 class BenchmarkServiceError(Exception):
@@ -164,6 +166,10 @@ class BenchmarkServiceUnauthenticatedError(BenchmarkServiceError):
 
     def __str__(self) -> str:
         return "Authentication failed: " + super().__str__()
+
+
+class BenchmarkServiceInvalidResponseError(BenchmarkServiceError):
+    """Exception raised when a response body from the service is not valid JSON or does not match its schema."""
 
 
 class BenchmarkServiceStreamError(BenchmarkServiceError):
@@ -233,6 +239,21 @@ def _status_error(response: httpx.Response, operation: str) -> BenchmarkServiceE
         status_code=response.status_code,
         detail=_response_detail(response),
     )
+
+
+@contextmanager
+def _parsing_body(operation: str, status_code: int | None = None) -> Generator[None]:
+    try:
+        yield
+    except ValueError as error:
+        raise BenchmarkServiceInvalidResponseError(
+            f"{operation} returned an invalid response body", status_code=status_code
+        ) from error
+
+
+def _parse_body(response: httpx.Response, model: type[_Body], operation: str) -> _Body:
+    with _parsing_body(operation, response.status_code):
+        return model.model_validate(response.json())
 
 
 def _require_ok(response: httpx.Response, operation: str) -> None:
@@ -531,7 +552,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "Health check")
 
-        return HealthCheckResponse.model_validate(response.json())
+        return _parse_body(response, HealthCheckResponse, "Health check")
 
     @_retry_http
     async def version(self, dataset: str | None = None) -> VersionResponse:
@@ -544,7 +565,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "Version check")
 
-        return VersionResponse.model_validate(response.json())
+        return _parse_body(response, VersionResponse, "Version check")
 
     @_retry_http
     async def list_datasets(self) -> ListDatasetsResponse:
@@ -554,7 +575,7 @@ class BenchmarkServiceClient:
             raise _unauthenticated_error(response)
         if response.status_code != 200:
             raise _status_error(response, "Dataset listing")
-        return ListDatasetsResponse.model_validate(response.json())
+        return _parse_body(response, ListDatasetsResponse, "Dataset listing")
 
     @_retry_http
     async def resolve_dataset(self, dataset: str, version: str | None = None) -> ResolveDatasetResponse:
@@ -564,7 +585,7 @@ class BenchmarkServiceClient:
         body = ResolveDatasetRequest(dataset=dataset, version=version)
         response = await self._http_request("POST", f"{self._url}/resolve-dataset", json=body.model_dump())
         _require_ok(response, "Dataset resolution")
-        resolved = ResolveDatasetResponse.model_validate(response.json())
+        resolved = _parse_body(response, ResolveDatasetResponse, "Dataset resolution")
         if resolved.dataset != dataset:
             raise BenchmarkServiceError("The service resolved a different dataset")
         return resolved
@@ -591,7 +612,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "Verify task ids")
 
-        return VerifyTaskIdsResponse.model_validate(response.json())
+        return _parse_body(response, VerifyTaskIdsResponse, "Verify task ids")
 
     @_retry_http
     async def grading_requirements_response(
@@ -601,7 +622,7 @@ class BenchmarkServiceClient:
         body = GradingRequirementsRequest(task_id=task_id, dataset=dataset)
         response = await self._http_request("POST", f"{self._url}/grading-requirements", json=body.model_dump())
         _require_ok(response, "Grading requirements")
-        return GradingRequirementsResponse.model_validate(response.json())
+        return _parse_body(response, GradingRequirementsResponse, "Grading requirements")
 
     async def grading_requirements(self, task_id: str, dataset: str | None = None) -> list[str]:
         """Retrieve the Gateway model keys required to grade this task."""
@@ -615,7 +636,7 @@ class BenchmarkServiceClient:
         body = MonitoringRequirementsRequest(task_ids=task_ids, dataset=dataset)
         response = await self._http_request("POST", f"{self._url}/monitoring-requirements", json=body.model_dump())
         _require_ok(response, "Monitoring requirements")
-        return MonitoringRequirementsResponse.model_validate(response.json())
+        return _parse_body(response, MonitoringRequirementsResponse, "Monitoring requirements")
 
     @_retry_http
     async def retrieve_task(
@@ -634,7 +655,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "Retrieve task")
 
-        return RetrieveTaskResponse.model_validate(response.json())
+        return _parse_body(response, RetrieveTaskResponse, "Retrieve task")
 
     async def run_with_sandbox_recovery(
         self,
@@ -707,7 +728,8 @@ class BenchmarkServiceClient:
         finally:
             if sandbox_handler is not None:
                 await sandbox_handler.close()
-        return SetupTaskResponse.model_validate(result)
+        with _parsing_body("Setup task"):
+            return SetupTaskResponse.model_validate(result)
 
     @_retry_http
     async def evaluate_response(
@@ -744,7 +766,8 @@ class BenchmarkServiceClient:
 
         _require_ok(resp, "Evaluate response")
 
-        return resp.json()
+        with _parsing_body("Evaluate response", resp.status_code):
+            return resp.json()
 
     async def resume_evaluation(
         self,
@@ -859,7 +882,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "Final score")
 
-        return FinalScoreResponse.model_validate(response.json())
+        return _parse_body(response, FinalScoreResponse, "Final score")
 
     @_retry_http
     async def list_tasks(self, dataset: str) -> V1DatasetTasksResponse:
@@ -874,7 +897,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "List tasks")
 
-        return V1DatasetTasksResponse.model_validate(response.json())
+        return _parse_body(response, V1DatasetTasksResponse, "List tasks")
 
     async def v1_upload_url(
         self,
@@ -899,7 +922,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "v1 upload URL request")
 
-        return V1UploadUrlResponse.model_validate(response.json())
+        return _parse_body(response, V1UploadUrlResponse, "v1 upload URL request")
 
     async def v1_evaluate(
         self,
@@ -936,7 +959,7 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "v1 evaluate")
 
-        return V1EvalResponse.model_validate(response.json())
+        return _parse_body(response, V1EvalResponse, "v1 evaluate")
 
     async def v1_score(
         self,
@@ -955,4 +978,4 @@ class BenchmarkServiceClient:
 
         _require_ok(response, "v1 score")
 
-        return V1ScoreResponse.model_validate(response.json())
+        return _parse_body(response, V1ScoreResponse, "v1 score")

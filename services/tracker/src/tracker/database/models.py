@@ -492,6 +492,8 @@ class SandboxCostCursor(SQLModel, table=True):
     org_id: UUID = Field(foreign_key="org.id", primary_key=True)
     secret_name: str = Field(primary_key=True)
     next_hour: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    recheck_24h: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    recheck_96h: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
 
 
 class SandboxUnmatchedUsage(SQLModel, table=True):

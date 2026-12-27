@@ -6,10 +6,17 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from benchmark_service.client import (
+    BenchmarkServiceError,
+    BenchmarkServiceInvalidResponseError,
+    BenchmarkServiceUnauthenticatedError,
+)
+from pydantic import BaseModel, ValidationError
 from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, select
 
 from tests.utils import TEST_ORG_ID
+from benchmark_service import SandboxAccountRejectedError
 from tracker.database.models import Benchmark, Org, Task
 from tracker.domain import TaskStatus
 from tracker.exceptions import ExecutionAuthorityRevoked, OutputArtifactError, SandboxError, SandboxSetupError
@@ -627,4 +634,35 @@ async def test_tracked_task_skips_sentry_when_failure_write_is_rejected(
     ],
 )
 def test_should_capture_task_failure_filters_missing_output_artifacts(exc: Exception, expected: bool) -> None:
-    assert should_capture_task_failure(exc) is expected
+    assert should_capture_task_failure(exc, own_sandbox_account=True) is expected
+
+
+@pytest.mark.description(
+    "Invalid bodies and 4xx rejections from custom services stay out of Sentry while our own errors report."
+)
+@pytest.mark.parametrize(
+    ("exc", "custom_benchmark_service", "expected"),
+    [
+        (BenchmarkServiceInvalidResponseError("invalid body", status_code=200), True, False),
+        (BenchmarkServiceInvalidResponseError("invalid body", status_code=200), False, True),
+        (ValidationError.from_exception_data(BaseModel.__name__, []), True, True),
+        (BenchmarkServiceError("not found", status_code=404), True, False),
+        (BenchmarkServiceError("not found", status_code=404), False, True),
+        (BenchmarkServiceUnauthenticatedError("unauthorized", status_code=401), True, False),
+        (BenchmarkServiceError("server error", status_code=500), True, True),
+    ],
+)
+def test_should_capture_task_failure_filters_custom_benchmark_service_rejections(
+    exc: Exception, custom_benchmark_service: bool, expected: bool
+) -> None:
+    assert (
+        should_capture_task_failure(exc, own_sandbox_account=False, custom_benchmark_service=custom_benchmark_service)
+        is expected
+    )
+
+
+@pytest.mark.description("A rejected sandbox account goes to Sentry only when the account is not the customer's own.")
+@pytest.mark.parametrize("own_account", [True, False])
+def test_rejected_sandbox_account_reports_only_shared_accounts(own_account: bool) -> None:
+    error = SandboxAccountRejectedError("Token not found")
+    assert should_capture_task_failure(error, own_sandbox_account=own_account) is not own_account

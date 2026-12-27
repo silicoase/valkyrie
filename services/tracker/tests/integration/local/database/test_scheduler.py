@@ -110,7 +110,7 @@ from tracker.database.models import (
     Task,
 )
 from tracker.database.session import get_session
-from tracker.domain import BenchmarkStatus, ExecutorDispatchKind, RetryMode, TaskStatus
+from tracker.domain import BenchmarkStatus, BudgetWaitReason, ExecutorDispatchKind, RetryMode, TaskStatus
 from tracker.exceptions import ExecutionAuthorityRevoked, SandboxSetupError
 from tracker.executor.control_app import app as control_app
 from tracker.executor.control_protocol import AttemptRef, PhaseRef
@@ -410,11 +410,11 @@ def test_reserved_run_clears_budget_wait_when_capped(postgres_session: Session) 
     postgres_session.add_all([run, waiting])
     postgres_session.commit()
     repository = BenchmarkRepository(postgres_session)
-    assert repository.admission_waits([run.id]) == {run.id: (1, "waiting for room on the quota")}
+    assert repository.admission_waits([run.id]) == {run.id: (1, "waiting for Model Budget quota")}
 
     update_benchmark_concurrency(run.id, 1, postgres_session, org)
 
-    assert repository.admission_waits([run.id]) == {}
+    assert repository.admission_waits([run.id]) == {run.id: (0, None)}
     assert waiting.admission_wait_reason is None
     assert building.status == TaskStatus.BUILDING
 
@@ -2436,20 +2436,15 @@ async def test_recovery_removes_candidates_without_current_execution_authority(
 
 def _reserve_grant_permission(
     session: Session, scheduler: SchedulerRepository
-) -> Callable[[Task, budget_admission.BudgetAttempt, UUID, Callable[[], Task | None]], datetime | str | None]:
-    def permission(
-        task: Task,
-        attempt: budget_admission.BudgetAttempt,
-        dispatch_id: UUID,
-        lock_current_task: Callable[[], Task | None],
-    ) -> datetime | str | None:
+) -> Callable[[Task, budget_admission.BudgetAttempt, UUID], datetime | str | None]:
+    def permission(task: Task, attempt: budget_admission.BudgetAttempt, dispatch_id: UUID) -> datetime | str | None:
         return budget_admission.reserve_permission(
             session,
             task,
             attempt,
             dispatch_id,
             database_now=scheduler.database_now,
-            lock_current_task=lock_current_task,
+            lock_current_task=lambda: scheduler.lock_pending_admission_task(task.id, task.started_at),
         )
 
     return permission
@@ -2538,8 +2533,8 @@ def test_reserved_grant_recovers_after_budget_outage(
         assert disabled_task.model_budget_grant_generation is None
     postgres_session.refresh(task)
     assert task.status == TaskStatus.PENDING
-    assert task.admission_wait_reason == "unreachable"
-    assert benchmarks.admission_waits([run.id]) == {run.id: (1, "model budget unreachable")}
+    assert task.admission_wait_reason == BudgetWaitReason.UNREACHABLE.value
+    assert benchmarks.admission_waits([run.id]) == {run.id: (1, "Model Budget admission unavailable")}
 
     assert len(requests) == 1
     assert grant() == 1
@@ -2660,7 +2655,7 @@ def test_unavailable_dispatches_do_not_block_queue(
         postgres_session.refresh(task)
     assert [task.status for task in tasks] == [TaskStatus.PENDING] * managed_count + [TaskStatus.BUILDING]
     assert [task.admission_wait_reason for task in tasks] == [
-        "history" if history_wait else "unreachable",
+        BudgetWaitReason.HISTORY.value if history_wait else BudgetWaitReason.UNREACHABLE.value,
         *([None] * managed_count),
     ]
 
@@ -2687,12 +2682,7 @@ def test_expired_head_claim_does_not_stop_pass(postgres_session: Session, monkey
         reads += 1
         return now + timedelta(seconds=11) if reads > 1 else now
 
-    def permission(
-        task: Task,
-        attempt: budget_admission.BudgetAttempt,
-        dispatch_id: UUID,
-        lock_current_task: Callable[[], Task | None],
-    ) -> datetime | str | None:
+    def permission(task: Task, attempt: budget_admission.BudgetAttempt, dispatch_id: UUID) -> datetime | str | None:
         calls.append(task.id)
         return budget_admission.reserve_permission(
             postgres_session,
@@ -2700,7 +2690,7 @@ def test_expired_head_claim_does_not_stop_pass(postgres_session: Session, monkey
             attempt,
             dispatch_id,
             database_now=clock,
-            lock_current_task=lock_current_task,
+            lock_current_task=lambda: scheduler.lock_pending_admission_task(task.id, task.started_at),
         )
 
     assert (
@@ -2847,7 +2837,7 @@ def test_budget_wait_skips_dispatch(
     )
 
     with Session(postgres_engine) as reader:
-        assert reader.get_one(Task, head.id).admission_wait_reason == "unreachable"
+        assert reader.get_one(Task, head.id).admission_wait_reason == BudgetWaitReason.UNREACHABLE.value
     postgres_session.refresh(head)
     postgres_session.refresh(sibling)
     postgres_session.refresh(alias_task)

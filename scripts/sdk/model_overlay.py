@@ -30,7 +30,11 @@ MODELS: dict[str, ModelOverlay] = {
     },
     "BudgetEstimatorScore": {"module": "budget"},
     "BudgetModelPolicy": {"module": "budget", "fields": {"estimator_scores": {"default": []}}},
-    "BudgetModelPolicyDetail": {"module": "budget", "parent": "BudgetModelPolicy"},
+    "BudgetModelPolicyDetail": {
+        "module": "budget",
+        "parent": "BudgetModelPolicy",
+        "drop": ("admission", "waiting_by_reason"),
+    },
     "AccessKeyResponse": {
         "module": "account",
         "doc": "A new access key; Tracker returns `key` only when it creates the key.",

@@ -15,6 +15,7 @@ import httpx
 from sqlalchemy.engine import Connection, Engine
 from sqlmodel import Session
 
+from tracker.clients.model_budget import PolicyResolution
 from tracker.clients.projects import ProjectServiceUnavailableError
 from tracker.database.models import (
     FINISHED_BENCHMARK_STATUSES,
@@ -31,6 +32,7 @@ from tracker.repositories.model_budget import ModelBudgetRepository
 from tracker.repositories.project import ProjectRepository
 from tracker.services.datasets.ref import HostedDataset
 from tracker.services.model_budgets.policy import (
+    confirmed_budget_concurrency_by_run,
     confirmed_budget_controls_concurrency,
     quota_pause_label,
     run_budget_model,
@@ -133,39 +135,20 @@ def fetch_benchmark_response(
 def run_admission_waits(
     runs: Sequence[Benchmark], benchmarks: BenchmarkRepository, policies: ModelBudgetRepository
 ) -> dict[UUID, tuple[int, str]]:
-    waits = benchmarks.admission_waits([run.id for run in runs])
+    pending = benchmarks.admission_waits([run.id for run in runs])
+    waits = {run_id: (count, reason) for run_id, (count, reason) in pending.items() if reason is not None}
     models = {
         run.id: model
         for run in runs
-        if run.status not in FINISHED_BENCHMARK_STATUSES and (model := run_budget_model(run)) is not None
+        if run.status not in FINISHED_BENCHMARK_STATUSES
+        and run.id in pending
+        and (model := run_budget_model(run)) is not None
     }
     pauses = policies.quota_pauses(set(models.values())) if models else {}
     for run_id, model in models.items():
         if model in pauses:
             waits[run_id] = (waits.get(run_id, (0, ""))[0], quota_pause_label(pauses[model]))
     return waits
-
-
-def _run_budget_statuses(runs: Sequence[Benchmark], waits: dict[UUID, tuple[int, str]]) -> dict[UUID, RunBudgetStatus]:
-    models: dict[str, list[UUID]] = defaultdict(list)
-    for run in runs:
-        if run.status not in FINISHED_BENCHMARK_STATUSES and (model := run_budget_model(run)) is not None:
-            models[model].append(run.id)
-    enabled = {
-        run_id: policy
-        for model, run_ids in models.items()
-        if (policy := run_budget_policy(model, tuple(run_ids))) is not None
-        for run_id in run_ids
-    }
-    return {
-        run_id: RunBudgetStatus(
-            used_tpm=policy.used_tpm,
-            admission_limit_tpm=policy.admission_limit_tpm,
-            holding_tasks=policy.holding_tasks.get(run_id, 0),
-            waiting_tasks=waits[run_id][0] if run_id in waits else 0,
-        )
-        for run_id, policy in enabled.items()
-    }
 
 
 def _fetch_result_histories(
@@ -258,8 +241,9 @@ def fetch_average_task_breakdown(benchmark_id: UUID, session: Session, org_id: U
 
 
 RESULT_POLL_INTERVAL = 5
+RESULT_BUDGET_LOOKUP_CONCURRENCY = 4
 
-_RunSnapshot = dict[UUID, tuple[Benchmark, dict[TaskStatus, int], bool, str | None, RunBudgetStatus | None]]
+_RunSnapshot = dict[UUID, tuple[Benchmark, dict[TaskStatus, int], bool, tuple[int, str] | None]]
 
 
 def _read_runs(bind: Engine | Connection | None, benchmark_ids: Sequence[UUID]) -> _RunSnapshot:
@@ -269,18 +253,8 @@ def _read_runs(bind: Engine | Connection | None, benchmark_ids: Sequence[UUID]) 
         rows = repository.list_with_final_evaluation(benchmark_ids)
         policies = ModelBudgetRepository(session)
         waits = run_admission_waits(rows, repository, policies)
-        concurrency = {row.id: confirmed_budget_controls_concurrency(row, policies) for row in rows}
-    budgets = _run_budget_statuses(rows, waits)
-    return {
-        row.id: (
-            row,
-            breakdowns.get(row.id, {}),
-            concurrency[row.id],
-            waits[row.id][1] if row.id in waits else None,
-            budgets.get(row.id),
-        )
-        for row in rows
-    }
+        concurrency = confirmed_budget_concurrency_by_run(rows, policies)
+    return {row.id: (row, breakdowns.get(row.id, {}), concurrency[row.id], waits.get(row.id)) for row in rows}
 
 
 class _ResultPoller:
@@ -288,6 +262,34 @@ class _ResultPoller:
         self._bind = bind
         self._subscribers: dict[UUID, set[asyncio.Queue[_RunSnapshot]]] = {}
         self._task: asyncio.Task[None] | None = None
+        self._budget_tasks: dict[str, asyncio.Task[None]] = {}
+        self._budget_slots = asyncio.Semaphore(RESULT_BUDGET_LOOKUP_CONCURRENCY)
+        self.policies: dict[UUID, PolicyResolution] = {}
+
+    def refresh_budgets(self, snapshot: _RunSnapshot) -> None:
+        models: dict[str, list[UUID]] = defaultdict(list)
+        for run, _, _, _ in snapshot.values():
+            if run.status not in FINISHED_BENCHMARK_STATUSES and (model := run_budget_model(run)) is not None:
+                models[model].append(run.id)
+        for model, run_ids in models.items():
+            if model not in self._budget_tasks:
+                self._budget_tasks[model] = asyncio.create_task(self._refresh_budget(model, run_ids))
+
+    async def _refresh_budget(self, model: str, run_ids: list[UUID]) -> None:
+        try:
+            async with self._budget_slots:
+                if self._subscribers.keys().isdisjoint(run_ids):
+                    return
+                policy = await asyncio.to_thread(run_budget_policy, model, tuple(run_ids))
+        finally:
+            del self._budget_tasks[model]
+        for run_id in run_ids:
+            if run_id not in self._subscribers:
+                continue
+            if policy is None:
+                self.policies.pop(run_id, None)
+            else:
+                self.policies[run_id] = policy
 
     @asynccontextmanager
     async def subscribe(self, benchmark_id: UUID) -> AsyncIterator[asyncio.Queue[_RunSnapshot]]:
@@ -302,6 +304,7 @@ class _ResultPoller:
             watchers.discard(updates)
             if not watchers:
                 del self._subscribers[benchmark_id]
+                self.policies.pop(benchmark_id, None)
             if not self._subscribers and self._task is not None:
                 self._task.cancel()
                 self._task = None
@@ -316,6 +319,7 @@ class _ResultPoller:
                 logger.exception("Result stream poll failed for %d runs", len(benchmark_ids))
                 capture_exception(error)
                 continue
+            self.refresh_budgets(snapshot)
             for benchmark_id in benchmark_ids:
                 for updates in self._subscribers.get(benchmark_id, ()):
                     if updates.full():
@@ -343,14 +347,23 @@ async def stream_benchmark_results(
         run = snapshot.get(benchmark_id)
         if run is None or run[0].org_id != org_id:
             return f"{EVENT_ERROR} {json.dumps({'error': 'Run not found'})}\n\n", True
-        benchmark_row, breakdown, model_budget_uncapped, admission_wait_reason, budget = run
+        benchmark_row, breakdown, model_budget_uncapped, wait = run
+        policy = poller.policies.get(benchmark_id)
+        budget = None
+        if policy is not None and benchmark_row.status not in FINISHED_BENCHMARK_STATUSES:
+            budget = RunBudgetStatus(
+                used_tpm=policy.used_tpm,
+                admission_limit_tpm=policy.admission_limit_tpm,
+                holding_tasks=policy.holding_tasks.get(benchmark_id, 0),
+                waiting_tasks=wait[0] if wait else 0,
+            )
         response = benchmark_response(
             benchmark_row,
             breakdown,
             s3_bucket_url,
             storage_bucket,
             model_budget_uncapped=model_budget_uncapped,
-            admission_wait_reason=admission_wait_reason,
+            admission_wait_reason=wait[1] if wait else None,
             budget=budget,
         )
         data = f"{DATA_PREFIX} {response.model_dump_json()}\n\n"
@@ -360,7 +373,9 @@ async def stream_benchmark_results(
 
     try:
         snapshot = await database_call(partial(_read_runs, bind, [benchmark_id]))
-        async with _result_pollers.setdefault(bind, _ResultPoller(bind)).subscribe(benchmark_id) as updates:
+        poller = _result_pollers.setdefault(bind, _ResultPoller(bind))
+        async with poller.subscribe(benchmark_id) as updates:
+            poller.refresh_budgets(snapshot)
             while True:
                 event, complete = stream_event(snapshot)
                 yield event

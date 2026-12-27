@@ -148,24 +148,26 @@ def _snapshot_problems(config: TaskConfig, task_dir: Path) -> list[str]:
     return problems
 
 
-def _sandbox_problems(config: TaskConfig, task_dir: Path, kind: SandboxKind | None) -> list[str]:
+def _sandbox_problems(config: TaskConfig, task_dir: Path, kind: SandboxKind | None) -> tuple[list[str], list[str]]:
     graders = (
         [(None, config.verifier, [(config.verifier.environment, task_dir / "tests")])]
         if not config.steps
         else [(step.name, step_verifier(config, step), step_layers(config, step, task_dir)) for step in config.steps]
     )
     problems: list[str] = []
+    warnings: list[str] = []
     dockerfiles: set[Path] = set()
+    warning_dockerfiles: set[Path] = set()
     if kind == SandboxKind.DOCKERFILE or not config.environment.workdir:
         dockerfiles.add(task_dir / ENVIRONMENT_DIR / DOCKERFILE)
     for step_name, verifier, layers in graders:
         layer = verifier_kind(layers)
-        if (
-            verifier.is_separate
-            and layer == VerifierKind.DOCKERFILE
-            and not (verifier.environment or config.environment).workdir
-        ):
-            dockerfiles.add(next(folder / DOCKERFILE for _, folder in layers if (folder / DOCKERFILE).is_file()))
+        if verifier.is_separate and layer == VerifierKind.DOCKERFILE:
+            verifier_dockerfile = next(folder / DOCKERFILE for _, folder in layers if (folder / DOCKERFILE).is_file())
+            if not (verifier.environment or config.environment).workdir:
+                dockerfiles.add(verifier_dockerfile)
+            else:
+                warning_dockerfiles.add(verifier_dockerfile)
         runs_compose = layer == VerifierKind.COMPOSE or (layer == VerifierKind.AGENT and kind == SandboxKind.COMPOSE)
         subject = "a compose verifier" if step_name is None else f"the compose verifier of step {step_name!r}"
         if verifier.is_separate and runs_compose and (verifier.environment or config.environment).gpus:
@@ -179,12 +181,19 @@ def _sandbox_problems(config: TaskConfig, task_dir: Path, kind: SandboxKind | No
             and any(environment.network_mode == NetworkMode.NO_NETWORK for environment in environments)
         ):
             problems.append(f"{subject} can't list models while its main service has no network")
-    for dockerfile in sorted(dockerfiles):
+    for dockerfile in sorted(dockerfiles | warning_dockerfiles):
         try:
-            final_stage(dockerfile)
+            stage = final_stage(dockerfile)
         except (DockerfileLimitError, UnicodeDecodeError) as error:
-            problems.append(f"{dockerfile.relative_to(task_dir)}: {error}")
-    return problems
+            if dockerfile in dockerfiles:
+                problems.append(f"{dockerfile.relative_to(task_dir)}: {error}")
+        else:
+            if stage.from_stage is not None:
+                warnings.append(
+                    f"{dockerfile.relative_to(task_dir)}: final stage builds FROM earlier stage "
+                    f"{stage.from_stage!r}; Daytona v2 requires a registry image in the final FROM"
+                )
+    return problems, warnings
 
 
 def _hidden_verifier_dockerfile(config: TaskConfig, tests_dir: Path) -> list[str]:
@@ -356,7 +365,9 @@ def validate_task(task_dir: Path) -> TaskReport:
                 )
             errors.extend(_snapshot_problems(config, task_dir))
             errors.extend(_unsupported(config, raw, kind))
-            errors.extend(_sandbox_problems(config, task_dir, kind))
+            sandbox_errors, sandbox_warnings = _sandbox_problems(config, task_dir, kind)
+            errors.extend(sandbox_errors)
+            warnings.extend(sandbox_warnings)
             errors.extend(_env_problems(config))
             warnings.extend(_unknown_keys(raw))
             warnings.extend(_unset_header_references(config))

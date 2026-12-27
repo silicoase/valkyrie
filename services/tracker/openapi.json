@@ -6544,6 +6544,77 @@
         }
       }
     },
+    "/secrets/{name}/test-registry": {
+      "post": {
+        "summary": "Test Registry Endpoint",
+        "description": "Test a saved container registry credential without exposing its value.",
+        "operationId": "test_registry_endpoint",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_+=.@-]{1,128}$",
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RegistryConnectionResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "This Tracker reads secrets from its secrets file.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only organization admins can test their registry credentials.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The organization has no saved secret with that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/secrets/{name}": {
       "put": {
         "summary": "Set Secret Endpoint",
@@ -6844,7 +6915,14 @@
             }
           },
           "409": {
-            "description": "The handle or the name is already taken"
+            "description": "The handle or name is taken, or the project was created but its key request was rejected.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
           },
           "503": {
             "description": "The project service could not save the project or file its key request. If the project was saved, the error gives the route to retry only the key request.",
@@ -7110,7 +7188,7 @@
     "/projects/{handle}/archive": {
       "post": {
         "summary": "Archive Project",
-        "description": "Archive a project so new runs can't use it. Its runs and spend stay as they are, and unarchive brings it back.",
+        "description": "Archive a project so new runs can't use it. Archiving denies all pending limit and Gateway key requests without changing previous decisions, runs, or spend.",
         "operationId": "archive_project",
         "parameters": [
           {
@@ -7153,7 +7231,7 @@
     "/projects/{handle}/unarchive": {
       "post": {
         "summary": "Unarchive Project",
-        "description": "Let new runs use an archived project again. A project that is not archived is returned as it is.",
+        "description": "Let new runs use an archived project again without reopening denied requests. A project that is not archived is returned as it is.",
         "operationId": "unarchive_project",
         "parameters": [
           {
@@ -7889,6 +7967,16 @@
               }
             }
           },
+          "409": {
+            "description": "The project is archived or the organization has reached its daily or pending request quota.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorMessage"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -7958,7 +8046,7 @@
     "/projects/by-id/{project_id}/key-requests": {
       "post": {
         "summary": "File Key Request",
-        "description": "File a project's Gateway key request with the project service again after it failed at create. The project service returns the project's open request, so a retry makes no second request or key.",
+        "description": "File a Gateway key request or return the pending request or the approval for the current key.",
         "operationId": "file_key_request",
         "parameters": [
           {
@@ -8004,7 +8092,7 @@
             }
           },
           "409": {
-            "description": "The project requests no key from the project service.",
+            "description": "The project is archived, already has a key without an approved request, or does not use project service keys.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9021,7 +9109,7 @@
             }
           },
           "409": {
-            "description": "The limit request is already decided.",
+            "description": "The request is decided, approval targets an archived project, or the limit would not increase.",
             "content": {
               "application/json": {
                 "schema": {
@@ -9127,7 +9215,7 @@
             }
           },
           "409": {
-            "description": "The request is decided or an initial limit cannot be set.",
+            "description": "The request is decided, approval targets an archived project, or the initial limit cannot be set.",
             "content": {
               "application/json": {
                 "schema": {
@@ -18558,6 +18646,16 @@
             "type": "array",
             "title": "Estimator Scores"
           },
+          "admission": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelPolicyAdmission"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "running_tasks": {
             "type": "integer",
             "title": "Running Tasks"
@@ -18565,6 +18663,13 @@
           "held_tasks": {
             "type": "integer",
             "title": "Held Tasks"
+          },
+          "waiting_by_reason": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Waiting By Reason"
           }
         },
         "type": "object",
@@ -18580,8 +18685,10 @@
           "used_tpm",
           "defaults",
           "overrides",
+          "admission",
           "running_tasks",
-          "held_tasks"
+          "held_tasks",
+          "waiting_by_reason"
         ],
         "title": "BudgetModelPolicyDetail"
       },
@@ -22542,6 +22649,40 @@
         ],
         "title": "ModelCalls"
       },
+      "ModelPolicyAdmission": {
+        "properties": {
+          "observed_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Observed At"
+          },
+          "target_tpm": {
+            "type": "integer",
+            "title": "Target Tpm"
+          },
+          "rolling_tpm": {
+            "type": "integer",
+            "title": "Rolling Tpm"
+          },
+          "unused_reservations": {
+            "type": "integer",
+            "title": "Unused Reservations"
+          },
+          "remaining_tpm": {
+            "type": "integer",
+            "title": "Remaining Tpm"
+          }
+        },
+        "type": "object",
+        "required": [
+          "observed_at",
+          "target_tpm",
+          "rolling_tpm",
+          "unused_reservations",
+          "remaining_tpm"
+        ],
+        "title": "ModelPolicyAdmission"
+      },
       "ModelsResponse": {
         "properties": {
           "models": {
@@ -24920,6 +25061,34 @@
           "checks"
         ],
         "title": "Readiness"
+      },
+      "RegistryConnectionResult": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok"
+          },
+          "registry": {
+            "type": "string",
+            "title": "Registry"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ok",
+          "registry",
+          "kind",
+          "message"
+        ],
+        "title": "RegistryConnectionResult"
       },
       "RegradeBenchmarkRequest": {
         "properties": {

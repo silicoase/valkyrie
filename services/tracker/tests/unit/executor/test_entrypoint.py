@@ -10,8 +10,9 @@ from uuid import uuid4
 import pytest
 
 from tracker.config import ENVIRONMENT
+from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.executor import entrypoint
-from tracker.executor.control_protocol import ClaimDispatchResponse, DispatchRef
+from tracker.executor.control_protocol import AckDispatchResponse, ClaimDispatchResponse, DispatchRef
 
 _SOURCE = Path(__file__).resolve().parents[3] / "src"
 _IMPORT_WITHOUT_DATABASE = """
@@ -116,3 +117,66 @@ async def test_local_lease_cancels_work_when_renewal_is_blocked(monkeypatch: pyt
         renewal.cancel()
         await asyncio.gather(renewal, return_exceptions=True)
         lease.close()
+
+
+@pytest.mark.description("Revoked authority during `finish_dispatch` exits cleanly without reporting a dispatch error.")
+@pytest.mark.asyncio
+async def test_revoked_authority_on_finish_exits_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    benchmark_id = uuid4()
+    dispatch_id = uuid4()
+    client = Mock()
+    client.send = AsyncMock(
+        side_effect=[
+            ClaimDispatchResponse(
+                claimed=True,
+                payload={
+                    "benchmark_id_str": str(benchmark_id),
+                    "start_benchmark_request_json": "{}",
+                    "verified_task_ids": [],
+                    "execution_context_json": {"benchmark_id": str(benchmark_id)},
+                    "executor_release_id": "git-test",
+                    "telemetry_context": {},
+                },
+            ),
+            AckDispatchResponse(acknowledged=True),
+        ]
+    )
+    client.call = AsyncMock(side_effect=ExecutionAuthorityRevoked("Dispatch invocation authority was revoked"))
+    client.close = AsyncMock()
+    capture_error = Mock()
+    monkeypatch.setattr(entrypoint, "ControlClient", lambda **_kwargs: client)
+    monkeypatch.setattr(entrypoint, "process_benchmark", AsyncMock())
+    monkeypatch.setattr(entrypoint, "capture_dispatch_error", capture_error)
+    monkeypatch.setenv("EXECUTOR_CONTROL_URL", "http://control.test")
+    monkeypatch.setenv("EXECUTOR_BOOTSTRAP_KEY", "test-bootstrap")
+    monkeypatch.setenv("EXECUTOR_LAUNCHER", "ecs")
+
+    await entrypoint._run_dispatch(dispatch_id, Mock(), asyncio.Event())
+
+    capture_error.assert_not_called()
+    assert client.call.await_count == 1
+    client.close.assert_awaited_once()
+
+
+@pytest.mark.description("A failed dispatch in `main` exits via `SystemExit` after capturing once.")
+def test_main_exits_with_system_exit_after_capturing_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatch_id = uuid4()
+    capture_runner = Mock()
+    flush = Mock()
+    channel = Mock()
+    monkeypatch.setattr(entrypoint, "_run_dispatch", AsyncMock(side_effect=RuntimeError("boom")))
+    monkeypatch.setattr(entrypoint, "DeadlineChannel", lambda _fd: channel)
+    monkeypatch.setattr(entrypoint, "configure_logging", Mock())
+    monkeypatch.setattr(entrypoint, "configure_observability", Mock())
+    monkeypatch.setattr(entrypoint, "capture_runner_failure", capture_runner)
+    monkeypatch.setattr(entrypoint, "_flush_observability", flush)
+    monkeypatch.setenv("TRACKER_WATCHDOG_FD", "123")
+    monkeypatch.setattr(sys, "argv", ["executor-entrypoint", "--dispatch-id", str(dispatch_id)])
+
+    with pytest.raises(SystemExit) as exc_info:
+        entrypoint.main()
+
+    assert exc_info.value.code == 1
+    capture_runner.assert_called_once()
+    channel.close.assert_called_once()
+    flush.assert_called_once()

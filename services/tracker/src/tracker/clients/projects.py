@@ -185,11 +185,15 @@ class ProjectServiceClient:
         return self._client.post(f"/orgs/{org_id}/projects/{project_id}/service-keys{path}", json=body)
 
     def limit_requests(
-        self, project: Project, method: str, path: str = "", body: object = None, kind: RequestKind = "limit"
+        self,
+        org_id: UUID,
+        project_id: UUID,
+        method: str,
+        path: str = "",
+        body: object = None,
+        kind: RequestKind = "limit",
     ) -> httpx.Response:
-        return self._client.request(
-            method, f"/orgs/{project.org_id}/projects/{project.id}/{kind}-requests{path}", json=body
-        )
+        return self._client.request(method, f"/orgs/{org_id}/projects/{project_id}/{kind}-requests{path}", json=body)
 
     def limit_request_queue(self, status: str | None, kind: RequestKind = "limit") -> httpx.Response:
         return self._client.get(f"/{kind}-requests", params={"status": status} if status else {})

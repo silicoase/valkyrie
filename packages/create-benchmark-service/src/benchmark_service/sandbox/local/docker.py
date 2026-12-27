@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import codecs
 import io
+import json
 import logging
 import math
 import os
@@ -15,7 +17,7 @@ from collections.abc import AsyncGenerator, Generator, Mapping
 from contextlib import aclosing, contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Literal, cast
 from uuid import uuid4
 
 from aiodocker import Docker
@@ -30,10 +32,12 @@ from benchmark_service.sandbox.types import (
     DockerfileSource,
     ExecResult,
     ImageSource,
+    RegistryAuth,
     Resources,
     MAX_SANDBOX_LIFETIME_SECONDS,
     Sandbox,
     SandboxBuildError,
+    SandboxCapabilities,
     SandboxCommandError,
     SandboxConnectionError,
     SandboxCreateRequest,
@@ -59,6 +63,10 @@ class DockerProviderConfig(ProviderConfig[Literal["docker"]]):
 
     def create_provider(self) -> SandboxProvider:
         return DockerSandboxProvider()
+
+
+class DockerRootImageSource(ImageSource):
+    pass
 
 
 class _ContainerInfo(BaseModel):
@@ -265,6 +273,7 @@ def _build_container_config(request: SandboxCreateRequest, image: str) -> JSONOb
     labels = {**request.labels, _MANAGED_LABEL: "true", _NAME_LABEL: request.name}
     return {
         "Image": image,
+        **({"User": "root"} if isinstance(request.source, DockerRootImageSource) else {}),
         "Entrypoint": ["/bin/sh", "-c"],
         "Cmd": [f"trap 'exit 0' TERM INT; sleep {MAX_SANDBOX_LIFETIME_SECONDS} & wait $!"],
         "Env": [f"{key}={value}" for key, value in request.env_vars.items()],
@@ -295,11 +304,10 @@ class DockerSandboxProvider(SandboxProvider):
             container, info = await self._get_container(instance_id)
             return DockerSandbox(container, info)
 
-    async def _docker_cli(self, *args: str) -> asyncio.subprocess.Process:
-        # The docker CLI applies the host's registry logins and credential helpers, which aiodocker does not read.
-        # DOCKER_CONTEXT overrides DOCKER_HOST in the CLI, unlike the explicit URL passed to aiodocker.
-        # Pin CLI calls to the same host selected when this provider was created, even if the environment changes.
+    async def _docker_cli(self, *args: str, extra_env: Mapping[str, str] | None = None) -> asyncio.subprocess.Process:
         env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
         host_args: list[str] = []
         if self._docker_host:
             env.pop("DOCKER_CONTEXT", None)
@@ -349,7 +357,7 @@ class DockerSandboxProvider(SandboxProvider):
                 raise SandboxBuildError(f"Failed to build {source.dockerfile}", log.decode(errors="replace"))
             return image_id_file.read_text().strip()
 
-    async def _ensure_image(self, image: str) -> None:
+    async def _ensure_image(self, image: str, registry_auth: RegistryAuth | None = None) -> None:
         with _docker_errors():
             try:
                 await self._docker.images.inspect(image)
@@ -358,22 +366,65 @@ class DockerSandboxProvider(SandboxProvider):
                 if error.status != 404:
                     raise
 
-        try:
-            process = await self._docker_cli("pull", "--quiet", image)
-        except OSError as error:
-            raise SandboxError("Pulling a missing Docker image requires the docker CLI on PATH") from error
-        try:
-            async with asyncio.timeout(_PULL_TIMEOUT_S):
-                output, _ = await process.communicate()
-        except TimeoutError as error:
-            raise SandboxError(f"Timed out pulling Docker image {image}") from error
-        finally:
-            if process.returncode is None:
-                process.kill()
-                await process.wait()
+        if registry_auth is not None and (registry_auth.kind == "ecr_role" or registry_auth.password is None):
+            raise UnsupportedSandboxConfigError(
+                "Local Docker private registry pulls require username and password credentials"
+            )
 
-        if process.returncode != 0:
-            raise SandboxError(f"Failed to pull Docker image {image}: {output.decode(errors='replace').strip()}")
+        with tempfile.TemporaryDirectory() as config_dir:
+            extra_env: dict[str, str] | None = None
+            if registry_auth is not None:
+                auth_host = (
+                    "https://index.docker.io/v1/"
+                    if registry_auth.registry in {"docker.io", "index.docker.io", "registry-1.docker.io"}
+                    else registry_auth.registry
+                )
+                token = base64.b64encode(f"{registry_auth.username}:{registry_auth.password}".encode()).decode("ascii")
+                config_data: dict[str, object] = {"auths": {auth_host: {"auth": token}}}
+                existing_config_dir = Path(os.environ.get("DOCKER_CONFIG") or (Path.home() / ".docker"))
+                existing_contexts = existing_config_dir / "contexts"
+                if existing_contexts.is_dir():
+                    (Path(config_dir) / "contexts").symlink_to(existing_contexts)
+                existing_config_file = existing_config_dir / "config.json"
+                if existing_config_file.is_file():
+                    try:
+                        current_context = json.loads(existing_config_file.read_text()).get("currentContext")
+                    except (OSError, ValueError):
+                        current_context = None
+                    if isinstance(current_context, str) and current_context:
+                        config_data["currentContext"] = current_context
+                (Path(config_dir) / "config.json").write_text(json.dumps(config_data))
+                extra_env = {"DOCKER_CONFIG": config_dir}
+
+            try:
+                process = await self._docker_cli("pull", "--quiet", image, extra_env=extra_env)
+            except OSError as error:
+                raise SandboxError("Pulling a missing Docker image requires the docker CLI on PATH") from error
+            try:
+                async with asyncio.timeout(_PULL_TIMEOUT_S):
+                    output, _ = await process.communicate()
+            except TimeoutError as error:
+                raise SandboxError(f"Timed out pulling Docker image {image}") from error
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+
+            if process.returncode != 0:
+                raise SandboxError(f"Failed to pull Docker image {image}: {output.decode(errors='replace').strip()}")
+
+    async def image_user(self, source: ImageSource) -> str | None:
+        await self._ensure_image(source.image, source.registry_auth)
+        with _docker_errors():
+            info = await self._docker.images.inspect(source.image)
+        config: object = info.get("Config")
+        if isinstance(config, dict) and isinstance(user := cast(dict[str, object], config).get("User"), str):
+            return user
+        return None
+
+    @property
+    def capabilities(self) -> SandboxCapabilities:
+        return SandboxCapabilities(private_registries=True)
 
     def fit(self, resources: Resources, *, requires_nested_docker: bool = False) -> Resources:
         if requires_nested_docker:
@@ -390,9 +441,8 @@ class DockerSandboxProvider(SandboxProvider):
         _reject_unsupported(request)
         loop = asyncio.get_running_loop()
         match request.source:
-            case ImageSource(image=image):
-                # create_timeout bounds container creation, so a large first pull must not run inside it.
-                await self._ensure_image(image)
+            case ImageSource(image=image, registry_auth=registry_auth):
+                await self._ensure_image(image, registry_auth)
                 deadline = loop.time() + request.create_timeout
             case DockerfileSource(build_timeout=build_timeout):
                 started = loop.time()

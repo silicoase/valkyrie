@@ -274,7 +274,10 @@ def set_org_payment_method(
 @router.put(
     "/orgs/{org_id}/default-project-budget",
     status_code=204,
-    description="Provision the default project's Gateway key and sync its budget to the org's funded wallet total.",
+    description=(
+        "For eligible orgs, raise the default project's budget to the funded wallet total if needed. "
+        "Request an initial Gateway key only for unarchived defaults without a key or a recorded request."
+    ),
 )
 def sync_org_default_project_budget(
     org_id: UUID,

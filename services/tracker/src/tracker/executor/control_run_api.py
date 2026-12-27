@@ -13,7 +13,7 @@ from executor_protocol import ExecutorDispatchStatus
 from tracker.clients import model_budget as budget_client
 from tracker.database.models import Benchmark, ErrorResult, ExecutorDispatch, FinalEvaluation, Task
 from tracker.database.session import get_session
-from tracker.domain import BenchmarkStatus, DocentReadingStatus, FailureCategory, TaskStatus
+from tracker.domain import BenchmarkStatus, CleanStopReason, DocentReadingStatus, FailureCategory, TaskStatus
 from tracker.executor.control_protocol import AttemptRef, PhaseRef
 from tracker.executor.control_queue import is_reserved_queue_pool_id, task_attempt_id
 from tracker.executor.control_runs import (
@@ -134,7 +134,9 @@ def _set_final_status(session: Session, benchmark: Benchmark, dispatch_id: UUID)
     if _runnable(session, benchmark):
         raise HTTPException(status_code=409, detail="Tasks are still runnable")
     status = BenchmarkStatus.STOPPED if _stopped(session, benchmark) else BenchmarkStatus.FINISHED
-    terminalize_active_dispatches(session, benchmark.id, except_dispatch_id=dispatch_id)
+    terminalize_active_dispatches(
+        session, benchmark.id, except_dispatch_id=dispatch_id, failure_reason=CleanStopReason.RUN_FINALIZED
+    )
     benchmark.status = status
     benchmark.finished_at = datetime.now(UTC)
     benchmark.error_message = None
@@ -423,7 +425,7 @@ def commit_run_error(
         error_type=body.failure.error_type,
         category=body.failure.category,
         cause_code=body.failure.cause_code,
-        failure_reason="RUN_ERROR",
+        failure_reason=CleanStopReason.RUN_ERROR,
     )
     decision = CommitRunErrorDecision(committed=committed, status=benchmark.status)
     session.commit()

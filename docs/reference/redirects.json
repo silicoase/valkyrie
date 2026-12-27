@@ -392,6 +392,22 @@
     "destination": "/reference/cli/secret#remove"
   },
   {
+    "source": "/reference/cli/registry/add",
+    "destination": "/reference/cli/registry#add"
+  },
+  {
+    "source": "/reference/cli/registry/list",
+    "destination": "/reference/cli/registry#list"
+  },
+  {
+    "source": "/reference/cli/registry/remove",
+    "destination": "/reference/cli/registry#remove"
+  },
+  {
+    "source": "/reference/cli/registry/test",
+    "destination": "/reference/cli/registry#test"
+  },
+  {
     "source": "/reference/cli/provider/set",
     "destination": "/reference/cli/provider#set"
   },

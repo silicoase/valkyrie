@@ -67,6 +67,7 @@ class RunProjectChange(NamedTuple):
 class BudgetTaskCounts(NamedTuple):
     running_tasks: int
     held_tasks: int
+    waiting_by_reason: dict[str, int]
 
 
 class RunFact(NamedTuple):
@@ -193,33 +194,43 @@ class BenchmarkRepository:
         benchmark = self._session.get(Benchmark, benchmark_id)
         return benchmark if benchmark is not None and benchmark.org_id == org_id else None
 
-    def admission_waits(self, benchmark_ids: Sequence[UUID]) -> dict[UUID, tuple[int, str]]:
+    def admission_waits(self, benchmark_ids: Sequence[UUID]) -> dict[UUID, tuple[int, str | None]]:
         return {
-            run_id: (waiting_count, _BUDGET_WAIT_BY_PRIORITY[cast(int, rank)].label)
+            run_id: (
+                waiting_count,
+                _BUDGET_WAIT_BY_PRIORITY[cast(int, rank)].label if rank is not None else None,
+            )
             for run_id, waiting_count, rank in self._session.exec(
                 select(
                     col(Task.benchmark),
-                    func.count(),
+                    func.count().filter(col(Task.admission_wait_reason).is_not(None)),
                     func.max(case(_BUDGET_WAIT_PRIORITY, value=col(Task.admission_wait_reason))),
                 )
                 .where(
                     col(Task.benchmark).in_(benchmark_ids),
-                    col(Task.status).in_((TaskStatus.PENDING, TaskStatus.BUILDING)),
-                    col(Task.admission_wait_reason).is_not(None),
+                    (col(Task.status) == TaskStatus.PENDING)
+                    | ((col(Task.status) == TaskStatus.BUILDING) & col(Task.admission_wait_reason).is_not(None)),
                 )
                 .group_by(col(Task.benchmark))
             ).all()
-            if rank is not None
         }
 
     def budget_task_counts(self, quota_members: Sequence[str]) -> BudgetTaskCounts:
         contract = _ARGUMENTS["contract"]
         running_statuses = (TaskStatus.BUILDING, TaskStatus.IN_PROGRESS, TaskStatus.EVALUATING)
-        running, held = self._session.exec(
+        waiting_by_reason: dict[str, int] = {}
+        running = 0
+        held = 0
+        for reason, running_count, held_count, waiting_count in self._session.exec(
             select(
+                col(Task.admission_wait_reason),
                 func.count().filter(col(Task.status).in_(running_statuses)),
                 func.count().filter(
                     col(Task.status) == TaskStatus.PENDING, col(Task.admission_wait_reason).is_not(None)
+                ),
+                func.count().filter(
+                    col(Task.status).in_((TaskStatus.PENDING, TaskStatus.BUILDING)),
+                    col(Task.admission_wait_reason).is_not(None),
                 ),
             )
             .select_from(Task)
@@ -229,8 +240,13 @@ class BenchmarkRepository:
                 contract["model"].as_string().in_(quota_members)
                 | contract["kwargs"]["model"].as_string().in_(quota_members)
             )
-        ).one()
-        return BudgetTaskCounts(running_tasks=running, held_tasks=held)
+            .group_by(col(Task.admission_wait_reason))
+        ):
+            running += running_count
+            held += held_count
+            if reason is not None and waiting_count:
+                waiting_by_reason[reason] = waiting_count
+        return BudgetTaskCounts(running_tasks=running, held_tasks=held, waiting_by_reason=waiting_by_reason)
 
     def clear_capped_budget_waits(self, benchmark: Benchmark) -> None:
         if benchmark.queue_pool_id is None or not is_reserved_queue_pool_id(benchmark.queue_pool_id):

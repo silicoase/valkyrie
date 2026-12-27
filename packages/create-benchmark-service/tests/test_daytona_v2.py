@@ -32,6 +32,7 @@ from benchmark_service.sandbox import (
     ComposeSource,
     DaytonaProviderConfig,
     DaytonaV2ProviderConfig,
+    DockerfileSource,
     ImageSource,
     Resources,
     SandboxAccountRejectedError,
@@ -454,6 +455,41 @@ async def test_filesystem_entry_limit_build_error_explains_how_to_fix(
     assert caught.value.build_log == raw
 
 
+@pytest.mark.description(
+    "A Daytona v2 400 error while registering a Dockerfile becomes a SandboxBuildError, while an image pull stays a SandboxError."
+)
+@pytest.mark.parametrize(
+    ("use_dockerfile", "expected_type"),
+    [(True, SandboxBuildError), (False, SandboxError)],
+    ids=["dockerfile-400", "image-pull-400"],
+)
+async def test_dockerfile_400_on_image_registration_is_a_build_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_dockerfile: bool,
+    expected_type: type[SandboxError],
+) -> None:
+    client = FakeClient()
+    detail = 'bad request: build context Dockerfile "Dockerfile": the final stage must build FROM a registry image'
+
+    async def fail_register(*_args: Any, **_kwargs: Any) -> Any:
+        raise DaytonaError(detail, status_code=400)
+
+    if use_dockerfile:
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text("FROM python:3.12 AS base\nFROM base\n")
+        client.images.build_from_context = fail_register  # type: ignore[method-assign]
+        source = DockerfileSource(dockerfile=str(dockerfile))
+    else:
+        client.images.pull = fail_register  # type: ignore[method-assign]
+        source = ImageSource(image="ubuntu:24.04")
+
+    with pytest.raises(expected_type) as caught:
+        await _provider(monkeypatch, client).create_sandbox(_request(source=source))
+    assert type(caught.value) is expected_type
+    assert "final stage must build FROM a registry image" in str(caught.value)
+
+
 @pytest.mark.description("A dropped connection while Daytona v2 registers or polls an image is retried.")
 async def test_dropped_image_registration_is_retried(monkeypatch: pytest.MonkeyPatch) -> None:
     client = FakeClient()
@@ -685,6 +721,7 @@ async def test_reserved_names_are_prefixed(monkeypatch: pytest.MonkeyPatch) -> N
 @pytest.mark.parametrize(
     ("error", "expected", "creation_rejected"),
     [
+        (DaytonaError("x", status_code=401, code="UNAUTHORIZED"), SandboxAccountRejectedError, False),
         (DaytonaError("x", status_code=403, code="ORG_SUSPENDED"), SandboxAccountRejectedError, False),
         (
             DaytonaError("x", status_code=402, code="PROJECT_BUDGET_EXCEEDED", source="DAYTONA_API"),
@@ -1127,7 +1164,10 @@ def test_has_ended_follows_state(state: str, ended: bool) -> None:
 def test_daytona_v2_is_priced_from_rates_and_it_checkpoints_and_forks(monkeypatch: pytest.MonkeyPatch) -> None:
     assert priced_provider_types() == ["daytona_v2", "vals_sandbox"]
     assert _provider(monkeypatch, FakeClient()).capabilities == SandboxCapabilities(
-        checkpoints=frozenset(CheckpointKind), checkpoint_listing=frozenset({CheckpointKind.MEMORY}), fork=True
+        checkpoints=frozenset(CheckpointKind),
+        checkpoint_listing=frozenset({CheckpointKind.MEMORY}),
+        fork=True,
+        private_registries=True,
     )
 
 

@@ -450,7 +450,8 @@ def test_projects_wallet_request(monkeypatch: pytest.MonkeyPatch, amount: str, b
         projects.limit_requests.assert_not_called()
     else:
         projects.limit_requests.assert_called_once_with(
-            project,
+            project.org_id,
+            project.id,
             "POST",
             path="?initial_only=true",
             body={

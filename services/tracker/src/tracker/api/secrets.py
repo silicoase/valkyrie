@@ -33,7 +33,8 @@ from tracker.secret_access import (
     tenant_secret_prefix,
 )
 from tracker.services.gateway.tokens import validate_gateway_destination
-from tracker.types import OrgContext, SecretEntry, SecretsResponse, SecretValueRequest
+from tracker.services.registries import RegistryConnectionResult, check_registry_secret
+from tracker.types import ErrorMessage, OrgContext, SecretEntry, SecretsResponse, SecretValueRequest
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/secrets")
@@ -211,6 +212,30 @@ def list_secret_uses(
             name: [SecretUse(agent=agent, env=env) for agent, env in sorted(uses)] for name, uses in references.items()
         }
     )
+
+
+@router.post(
+    "/{name}/test-registry",
+    response_model=RegistryConnectionResult,
+    responses={
+        400: {"model": ErrorMessage, "description": "This Tracker reads secrets from its secrets file."},
+        403: {"model": ErrorMessage, "description": "Only organization admins can test their registry credentials."},
+        404: {"model": ErrorMessage, "description": "The organization has no saved secret with that name."},
+    },
+    description="Test a saved container registry credential without exposing its value.",
+)
+async def test_registry_endpoint(
+    name: SecretName, org: Org = Depends(require_secret_writer)
+) -> RegistryConnectionResult:
+    if is_generated_project_gateway_secret_name(name):
+        raise HTTPException(status_code=404, detail="Registry secret not found.")
+    reference = f"{tenant_secret_prefix(org.id)}{name}"
+    try:
+        reject_managed_secret(reference)
+        value = await secret_store(org).get(reference)
+    except (ValueError, SecretNotFoundError, SecretAccessDeniedError):
+        raise HTTPException(status_code=404, detail="Registry secret not found.") from None
+    return await check_registry_secret(name, value)
 
 
 @router.put(

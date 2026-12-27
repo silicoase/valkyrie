@@ -21,7 +21,7 @@ from tracker.clients.model_gateway.machine import (
 from tracker.clients.projects import GatewayKeyConflictError, ProjectServiceUnavailableError, project_service
 from tracker.database.models import Org, Project
 from tracker.types import GatewayKeyHandOverResponse, ProjectLimit
-from tracker.exceptions import SecretAccessDeniedError, SecretNotFoundError
+from tracker.exceptions import ProjectLimitRequestDecidedError, SecretAccessDeniedError, SecretNotFoundError
 from tracker.repositories.project import ProjectRepository
 from tracker.repositories.run_hold import RunHoldRepository
 from tracker.local import config as local_config
@@ -62,7 +62,7 @@ def file_initial_key_request(
     projects: ProjectRepository, project: Project, amount: Decimal, reason: str | None, email: str | None
 ) -> None:
     body = {"limit_dollars": str(amount), "reason": initial_budget_reason(project, reason), "requested_by_email": email}
-    _ = projects.limit_requests(project, "POST", path="?initial_only=true", body=body, kind="key")
+    _ = projects.limit_requests(project.org_id, project.id, "POST", path="?initial_only=true", body=body, kind="key")
 
 
 def sync_default_project_budget(
@@ -76,10 +76,18 @@ def sync_default_project_budget(
     ):
         return False
     default_project = projects.get_or_create_default(org.id, created_by_email)
-    if default_project.gateway_request_id is None and default_project.gateway_key_id is None:
+    if (
+        default_project.archived_at is None
+        and default_project.gateway_request_id is None
+        and default_project.gateway_key_id is None
+    ):
         initial = min(budget_usd, _GATEWAY_AUTO_APPROVAL_CAP_USD)
         if legacy_gateway_retired():
-            file_initial_key_request(projects, default_project, initial, _WALLET_BUDGET_REASON, created_by_email)
+            try:
+                file_initial_key_request(projects, default_project, initial, _WALLET_BUDGET_REASON, created_by_email)
+            except ProjectLimitRequestDecidedError as error:
+                if str(error) != "Project is archived":
+                    raise
         else:
             projects.set_gateway_request(
                 default_project,

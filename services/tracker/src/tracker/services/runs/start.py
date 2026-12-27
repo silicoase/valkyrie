@@ -11,6 +11,7 @@ from uuid import UUID
 import sentry_sdk
 from benchmark_service import SandboxProvider, SandboxProviderConfig
 from benchmark_service.client import BenchmarkServiceClient, BenchmarkServiceError, BenchmarkServiceUnauthenticatedError
+from benchmark_service.sandbox.local.docker import DockerSandboxProvider
 from pydantic import ValidationError
 
 from tracker.services.runs.export import publish_completion
@@ -540,29 +541,18 @@ async def _process_benchmark(
         )
         dataset_ref = request.dataset_ref
         dataset_version = await run_control.read_dataset_version() if isinstance(dataset_ref, HostedDataset) else None
-        service: TaskService = await stack.enter_async_context(
-            request.benchmark_service
-            if dataset_ref is None
-            else dataset_service(
-                dataset_ref,
-                runtime.objects,
-                task_secret_reader(request, runtime, org),
-                _artifact_sink(runtime, benchmark_id),
-                dataset_version.task_digests if dataset_version is not None else None,
-                regrade_only=arguments.regraded_from_run_id is not None,
-                restrict_snapshots=restrict_default_provider(arguments, org.name),
-            )
-        )
-        if (
-            dataset_ref is None
-            and classify_benchmark_service_destination(snapshot.benchmark_name, request.custom_benchmark_service)
-            == BenchmarkServiceDestination.HOSTED
-        ):
-            wake_snapshot = await run_control.read_run_state(task_ids)
-            if not wake_snapshot.authority_current:
-                raise ExecutionAuthorityRevoked("Executor dispatch authority changed")
-            if wake_snapshot.benchmark_service_woken and isinstance(service, BenchmarkServiceClient):
-                await wait_for_benchmark_service(service)
+        service: TaskService | None = None
+        if dataset_ref is None:
+            service = await stack.enter_async_context(request.benchmark_service)
+            if (
+                classify_benchmark_service_destination(snapshot.benchmark_name, request.custom_benchmark_service)
+                == BenchmarkServiceDestination.HOSTED
+            ):
+                wake_snapshot = await run_control.read_run_state(task_ids)
+                if not wake_snapshot.authority_current:
+                    raise ExecutionAuthorityRevoked("Executor dispatch authority changed")
+                if wake_snapshot.benchmark_service_woken:
+                    await wait_for_benchmark_service(service)
         config = await runtime.get_sandbox_provider_config()
         set_run_context(request, sandbox_provider=config.type)
         if isinstance(service, BenchmarkServiceClient):
@@ -570,6 +560,21 @@ async def _process_benchmark(
         stack.enter_context(sandbox_provider_scope(config.type))
         provider = config.create_provider()
         stack.push_async_callback(lambda: finish_cleanup(asyncio.create_task(provider.close())))
+        if dataset_ref is not None:
+            service = await stack.enter_async_context(
+                dataset_service(
+                    dataset_ref,
+                    runtime.objects,
+                    task_secret_reader(request, runtime, org),
+                    _artifact_sink(runtime, benchmark_id),
+                    dataset_version.task_digests if dataset_version is not None else None,
+                    regrade_only=arguments.regraded_from_run_id is not None,
+                    restrict_snapshots=restrict_default_provider(arguments, org.name),
+                    auto_registry_auth=provider.capabilities.private_registries,
+                    local_docker=provider if isinstance(provider, DockerSandboxProvider) else None,
+                )
+            )
+        assert service is not None
         snapshot = await run_control.read_run_state(task_ids, create_missing_tasks=True)
         if not snapshot.authority_current:
             raise ExecutionAuthorityRevoked("Executor dispatch authority changed")

@@ -12,9 +12,41 @@ from typing import Annotated, Generic, Literal, Self, TypeVar
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, model_validator
 
 
+RegistryAuthKind = Literal["basic", "ghcr", "gcr", "ecr", "ecr_role"]
+
+
+class RegistryAuth(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    registry: str = Field(
+        min_length=1,
+        description="Registry host such as 'ghcr.io' or '123456789012.dkr.ecr.us-east-1.amazonaws.com'",
+    )
+    username: str = Field(min_length=1, description="Registry username, or IAM role ARN for ecr_role")
+    password: str | None = Field(
+        default=None,
+        repr=False,
+        description="Registry password or access token; omitted only for ecr_role",
+    )
+    kind: RegistryAuthKind = "basic"
+
+    @model_validator(mode="after")
+    def _validate_auth(self) -> Self:
+        if any(ch.isspace() for ch in self.registry) or "://" in self.registry or "/" in self.registry:
+            raise ValueError(f"registry must be a bare host such as 'ghcr.io', got {self.registry!r}")
+        if self.kind != "ecr_role" and not self.password:
+            raise ValueError(f"password is required for {self.kind!r} registry authentication")
+        return self
+
+
 class ImageSource(BaseModel):
     type: Literal["image"] = "image"
     image: str
+    registry_auth: RegistryAuth | None = Field(
+        default=None,
+        exclude=True,
+        description="Credentials for pulling a private container image",
+    )
 
 
 class SnapshotSource(BaseModel):
@@ -95,6 +127,7 @@ class SandboxCapabilities(BaseModel):
     checkpoints: frozenset[CheckpointKind] = frozenset()
     checkpoint_listing: frozenset[CheckpointKind] = frozenset()
     fork: bool = False
+    private_registries: bool = False
 
 
 BaseSandboxSource = Annotated[ImageSource | SnapshotSource, Field(discriminator="type")]

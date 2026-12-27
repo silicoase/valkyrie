@@ -1,4 +1,6 @@
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import FIRST_COMPLETED
+from concurrent.futures import wait as wait_for_reservations
 from datetime import datetime
 from uuid import UUID
 
@@ -12,7 +14,13 @@ from tracker.executor.control_store import dispatch_is_live
 from tracker.executor.dispatch_control import dispatch_can_grant_attempt
 from tracker.repositories.model_budget import ModelBudgetRepository
 from tracker.repositories.scheduler import SchedulerRepository
-from tracker.services.model_budgets.admission import BudgetAttempt, BudgetHeadWait, attempt_identity, mark_budget_wait
+from tracker.services.model_budgets.admission import (
+    BudgetAttempt,
+    BudgetHeadWait,
+    PendingBudgetReservation,
+    attempt_identity,
+    mark_budget_wait,
+)
 from tracker.services.model_budgets.delivery import record_model_grant, retire_attempt_authority
 from tracker.services.model_budgets.policy import (
     BudgetState,
@@ -67,7 +75,7 @@ def grant_prepared_tasks(
     capacities: Mapping[tuple[str, str], SandboxCapacity],
     capacity_read_at: datetime,
     limit: int,
-    reserve_permission: Callable[[Task, BudgetAttempt, UUID, Callable[[], Task | None]], datetime | str | None],
+    reserve_permission: Callable[[Task, BudgetAttempt, UUID], datetime | str | None | PendingBudgetReservation],
     states: Mapping[str, BudgetState],
     *,
     claim_limit: Callable[[], int],
@@ -96,16 +104,29 @@ def grant_prepared_tasks(
 
         def skip(candidate: SandboxAdmissionCandidate) -> bool:
             dispatch_id = candidate.executor_dispatch_id
-            if blocked_quotas and any(quota in blocked_quotas for _, _, quota, _ in policies.get(dispatch_id, ())):
+            dispatch_policies = policies.get(dispatch_id, ())
+            if blocked_quotas and any(quota in blocked_quotas for _, _, quota, _ in dispatch_policies):
                 return True
             wait = waits.get(dispatch_id)
+            if dispatch_id in pending:
+                if dispatch_id in ready:
+                    return False
+                blocked_quotas.update(quota for _, _, quota, _ in dispatch_policies)
+                return True
+            if saturated and dispatch_policies:
+                blocked_quotas.update(quota for _, _, quota, _ in dispatch_policies)
+                return True
             if wait is None or wait.task_id != candidate.task_row_id or wait.started_at != candidate.attempt_started_at:
                 return False
-            if wait.reason in (BudgetWaitReason.QUOTA, BudgetWaitReason.UNREACHABLE):
+            if wait.reason in (BudgetWaitReason.QUOTA, BudgetWaitReason.UNREACHABLE, BudgetWaitReason.PENDING):
                 blocked_quotas.update(quota for _, _, quota, _ in wait.policies)
             return True
 
-        waiting = [(dispatch_id, wait.task_id, wait.started_at) for dispatch_id, wait in waits.items()]
+        waiting = [
+            (dispatch_id, wait.task_id, wait.started_at)
+            for dispatch_id, wait in waits.items()
+            if dispatch_id not in ready
+        ]
         return repository.packed_admission_candidates(
             pool_id, capacities, capacity_read_at, size, statement, skip=skip, waiting=waiting
         )
@@ -158,16 +179,20 @@ def grant_prepared_tasks(
     for dispatch_id, cached in tuple(waits.items()):
         if cached.policies != policies.get(dispatch_id):
             del waits[dispatch_id]
+    pending = {key: item.reservation.future for key, item in waits.items() if item.reservation is not None}
+    saturated = False
 
     def defer(task: Task, dispatch_id: UUID, reason: str) -> None:
         nonlocal waited
         mark_budget_wait(task, reason)
+        pending.pop(dispatch_id, None)
         wait = BudgetHeadWait(task.id, task.started_at, policies[dispatch_id], reason)
         session.commit()
         waits[dispatch_id] = wait
         waited = True
 
     while processed < limit and can_start(processed, waited):
+        ready = {key for key, future in pending.items() if future.done()}
         remaining = limit - processed
         prefix: list[SandboxAdmissionCandidate] = []
         head = None
@@ -225,13 +250,23 @@ def grant_prepared_tasks(
             repository.record_build_reservations(pool_id, granted)
             processed += len(eligible)
             granted_count += len(granted)
-            if head is None:
+            if head is None and not pending:
                 break
             session.commit()
             continue
 
         if head is None:
-            break
+            for dispatch_id in ready:
+                del pending[dispatch_id]
+                del waits[dispatch_id]
+            if not pending:
+                break
+            session.rollback()
+            waited = True
+            done, _ = wait_for_reservations(pending.values(), timeout=1.0, return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            continue
         key = attempt_key(head)
         task_id, started_at, dispatch_id = key
         if dispatch_id not in policies:
@@ -239,47 +274,46 @@ def grant_prepared_tasks(
         locked = lock_head(key)
         if locked is None:
             break
+        if not can_start(processed, waited):
+            break
         candidate, task, scope, state = locked
         if wait := budget_scope_wait(state):
             defer(task, dispatch_id, wait)
             continue
 
-        if not can_start(processed, waited):
-            break
-        processed += 1
+        ready_wait = waits.get(dispatch_id)
         model_grant: tuple[BudgetAttempt, datetime] | None = None
         if state is BudgetState.ON:
             model_attempt = attempt_identity(scope, task, started_at)
-
-            def lock_current_task() -> Task | None:
-                nonlocal locked
-                locked = lock_head(key)
-                if locked is None:
-                    return None
-                _, current_task, current_scope, current_state = locked
-                if (
-                    current_state is not BudgetState.ON
-                    or attempt_identity(current_scope, current_task, started_at) != model_attempt
-                ):
-                    locked = None
-                    return None
-                return current_task
-
-            permission = reserve_permission(task, model_attempt, dispatch_id, lock_current_task)
-            if locked is None:
-                break
-            candidate, task, _, _ = locked
+            permission = reserve_permission(task, model_attempt, dispatch_id)
+            if isinstance(permission, PendingBudgetReservation):
+                waited = True
+                pending[dispatch_id] = permission.future
+                waits[dispatch_id] = BudgetHeadWait(
+                    task_id, started_at, policies[dispatch_id], BudgetWaitReason.PENDING, reservation=permission
+                )
+                continue
+            if pending.pop(dispatch_id, None) is not None:
+                saturated = False
             if permission is None:
                 if task.status is TaskStatus.ERROR:
                     session.commit()
                     continue
+                if ready_wait is None:
+                    session.rollback()
+                    saturated = True
+                    continue
                 break
             if isinstance(permission, str):
                 defer(task, dispatch_id, permission)
-                processed -= 1
                 continue
             model_grant = (model_attempt, permission)
+        if not can_start(processed, waited):
+            if model_grant is not None and ready_wait is not None:
+                waits[dispatch_id] = ready_wait
+            break
 
+        processed += 1
         valid_until = model_grant[1] if model_grant is not None else None
         if not repository.claim_pending_admissions([(task_id, started_at)], valid_until=valid_until):
             if model_grant is None:
@@ -296,4 +330,5 @@ def grant_prepared_tasks(
         repository.record_build_reservations(pool_id, [candidate])
         session.commit()
         granted_count += 1
+
     return granted_count

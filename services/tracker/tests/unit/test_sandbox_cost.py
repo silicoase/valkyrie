@@ -288,12 +288,10 @@ class TestAddSandboxHourCost:
         costs = CostRepository(database_session)
 
         costs.add_sandbox_hour_costs(
-            provider="daytona",
             hour=hour,
             usages=[(benchmark.id, _usage("sb-1", 1, last_end=hour + timedelta(minutes=20)))],
         )
         costs.add_sandbox_hour_costs(
-            provider="daytona",
             hour=hour + timedelta(hours=1),
             usages=[(benchmark.id, _usage("sb-1", 1, last_end=None))],
         )
@@ -322,7 +320,6 @@ class TestAddSandboxHourCost:
         costs = CostRepository(database_session)
         october_end = datetime(2026, 11, 1, tzinfo=UTC)
         costs.add_sandbox_hour_costs(
-            provider="daytona",
             hour=october_end - timedelta(hours=1),
             usages=[(benchmark.id, _usage("sb-1", 0.5, last_end=last_end))],
         )
@@ -343,7 +340,7 @@ class TestAddSandboxHourCost:
         costs = CostRepository(database_session)
 
         written = [
-            costs.add_sandbox_hour_costs(provider="daytona", hour=hour, usages=[(benchmark.id, _usage("sb-1", 0.5))])
+            costs.add_sandbox_hour_costs(hour=hour, usages=[(benchmark.id, _usage("sb-1", 0.5))])
             for _ in range(2)
             for hour in _hours(START, 3)
         ]
@@ -440,9 +437,7 @@ def _cursor(session: Session, org_id: UUID = TEST_ORG_ID, secret: str = SECRET_N
     return None if cursor is None else _as_utc(cursor.next_hour)
 
 
-@pytest.mark.description(
-    "The sweep reads each clock hour of an account's Daytona usage once, oldest first, from a stored cursor."
-)
+@pytest.mark.description("The initial pass reads each account's Daytona usage oldest first from its cursor.")
 class TestHourlyCursor:
     @pytest.mark.description("Overlapping runs share one listing read per organization hour.")
     async def test_overlapping_runs_read_each_hour_once(
@@ -706,7 +701,7 @@ class TestHourlyCursor:
 
         async def read_hour(org: Org, secret: str, start: datetime, end: datetime) -> HourUsage:
             with Session(bind) as other_worker:
-                CostRepository(other_worker).advance_usage_cursor(TEST_ORG_ID, SECRET_NAME, start, end)
+                CostRepository(other_worker).advance_usage_cursor(TEST_ORG_ID, SECRET_NAME, "next_hour", start, end)
                 other_worker.commit()
             return {"sb-1": _usage("sb-1", 0.5, last_end=end)}
 

@@ -1,6 +1,8 @@
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from threading import BoundedSemaphore
 from time import monotonic
 from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -83,16 +85,25 @@ def _attempt_state(task: Task) -> tuple[object, ...]:
     )
 
 
-def reserve_permission(
+@dataclass(frozen=True)
+class PreparedReservation:
+    request: ReservationRequest
+    attempt: BudgetAttempt
+    dispatch_id: UUID
+    expected: tuple[object, ...]
+    requested_at: datetime
+    revision: tuple[bool, int | None, str | None] | None
+
+
+def prepare_reservation(
     session: Session,
     task: Task,
     attempt: BudgetAttempt,
     dispatch_id: UUID,
     *,
     database_now: Callable[[], datetime],
-    lock_current_task: Callable[[], Task | None],
     reconfirm_generation: int | None = None,
-) -> datetime | str | None:
+) -> PreparedReservation | str:
     if (
         not budget_client.budget_configured()
         or attempt.model_key is None
@@ -141,52 +152,89 @@ def reserve_permission(
     policy = repository.policy_state(attempt.model_key, lock=False)
     revision = (policy.enabled, policy.policy_revision, policy.quota_key) if policy is not None else None
     session.rollback()
+    return PreparedReservation(request, attempt, dispatch_id, expected, requested_at, revision)
+
+
+def request_prepared_reservation(prepared: PreparedReservation) -> ReservationDecision | BudgetWaitReason:
     try:
-        response = budget_client.request_reservation(request)
-        fault = None
+        return budget_client.request_reservation(prepared.request)
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
-        response = None
-        fault = (
+        return (
             BudgetWaitReason.UNREACHABLE
             if isinstance(error, httpx.TransportError)
             or (isinstance(error, httpx.HTTPStatusError) and error.response.is_server_error)
             else BudgetWaitReason.MISCONFIGURED
         )
 
-    current = lock_current_task()
-    if current is None or _attempt_state(current) != expected:
+
+def finish_reservation(
+    session: Session,
+    prepared: PreparedReservation,
+    response: ReservationDecision | BudgetWaitReason,
+    *,
+    database_now: Callable[[], datetime],
+    current: Task | None,
+) -> datetime | str | None:
+    if current is None or _attempt_state(current) != prepared.expected:
         return None
+    repository = ModelBudgetRepository(session)
     repository.fence_claim_batch(shared=True)
-    if response is not None and response.reason in TASK_ERROR_REASONS:
-        return _fail_pending_attempt(session, repository, current, attempt, dispatch_id, response, database_now)
-    policy = repository.policy_state(attempt.model_key, lock=False)
+    if not isinstance(response, BudgetWaitReason) and response.reason in TASK_ERROR_REASONS:
+        return _fail_pending_attempt(
+            session, repository, current, prepared.attempt, prepared.dispatch_id, response, database_now
+        )
+    policy = repository.policy_state(prepared.request.model_key, lock=False)
     current_revision = (policy.enabled, policy.policy_revision, policy.quota_key) if policy is not None else None
-    if current_revision != revision:
+    if current_revision != prepared.revision:
         return BudgetWaitReason.PENDING
-    if reconfirm_generation is None and (policy is None or not policy.enabled):
+    if not prepared.request.reconfirm_existing and (policy is None or not policy.enabled):
         return BudgetWaitReason.PENDING
     quota_key = (policy.quota_key or policy.model_key) if policy is not None else None
-    if response is None:
-        if fault == BudgetWaitReason.UNREACHABLE and quota_key is not None:
-            _record_quota_pause(session, repository, quota_key, "budget_unreachable", requested_at)
-        return fault
-    if reconfirm_generation is None and response.quota_key is not None and response.quota_key != quota_key:
+    if isinstance(response, BudgetWaitReason):
+        if response == BudgetWaitReason.UNREACHABLE and quota_key is not None:
+            _record_quota_pause(session, repository, quota_key, "budget_unreachable", prepared.requested_at)
+        return response
+    if not prepared.request.reconfirm_existing and response.quota_key is not None and response.quota_key != quota_key:
         return BudgetWaitReason.PENDING
     if quota_key is not None and response.quota_key == quota_key:
         if response.quota_pause is not None or response.reason in {"merged_fit", "pacing_bucket"}:
-            _record_quota_pause(session, repository, quota_key, response.quota_pause, requested_at)
+            _record_quota_pause(session, repository, quota_key, response.quota_pause, prepared.requested_at)
     if response.admitted and response.valid_for is not None:
-        deadline = requested_at + response.valid_for
+        deadline = prepared.requested_at + response.valid_for
         if database_now() <= deadline:
             if quota_key is not None and response.quota_key == quota_key and response.quota_pause is None:
-                _record_quota_pause(session, repository, quota_key, None, requested_at)
-            if reconfirm_generation is None and repository.quota_pauses({attempt.model_key}):
+                _record_quota_pause(session, repository, quota_key, None, prepared.requested_at)
+            if not prepared.request.reconfirm_existing and repository.quota_pauses({prepared.request.model_key}):
                 return BudgetWaitReason.PENDING
             return deadline
         return BudgetWaitReason.PENDING
     if not response.admitted:
         return _wait_for_reservation(response)
     return BudgetWaitReason.PENDING
+
+
+def reserve_permission(
+    session: Session,
+    task: Task,
+    attempt: BudgetAttempt,
+    dispatch_id: UUID,
+    *,
+    database_now: Callable[[], datetime],
+    lock_current_task: Callable[[], Task | None],
+    reconfirm_generation: int | None = None,
+) -> datetime | str | None:
+    prepared = prepare_reservation(
+        session, task, attempt, dispatch_id, database_now=database_now, reconfirm_generation=reconfirm_generation
+    )
+    if isinstance(prepared, str):
+        return prepared
+    return finish_reservation(
+        session,
+        prepared,
+        request_prepared_reservation(prepared),
+        database_now=database_now,
+        current=lock_current_task(),
+    )
 
 
 def _fail_pending_attempt(
@@ -246,11 +294,7 @@ def _wait_for_reservation(response: ReservationDecision) -> str:
         return BudgetWaitReason.HISTORY
     if response.reason == "claim_expired":
         return BudgetWaitReason.PENDING
-    if (response.reason or "").startswith("quota_paused: ") or response.reason in {
-        "merged_fit",
-        "pacing_bucket",
-        "cache_accounting_in_use",
-    }:
+    if response.reason in {"merged_fit", "pacing_bucket"}:
         return BudgetWaitReason.QUOTA
     return BudgetWaitReason.MISCONFIGURED
 
@@ -269,12 +313,24 @@ def bound_attempt(task: Task, binding: ModelBudgetGrantBinding) -> BudgetAttempt
 
 
 @dataclass(frozen=True)
+class PendingBudgetReservation:
+    prepared: PreparedReservation
+    future: Future[ReservationDecision | BudgetWaitReason]
+
+
+@dataclass(frozen=True)
 class BudgetHeadWait:
     task_id: UUID
     started_at: datetime
     policies: frozenset[tuple[str, BudgetState, str, int | None]]
     reason: str
     retry_at: float = field(default_factory=lambda: monotonic() + _BUDGET_HEAD_RETRY_SECONDS)
+    reservation: PendingBudgetReservation | None = None
+
+
+MAX_PENDING_RESERVATIONS = 4
+_reservation_workers = ThreadPoolExecutor(max_workers=MAX_PENDING_RESERVATIONS, thread_name_prefix="budget-reserve")
+_reservation_slots = BoundedSemaphore(MAX_PENDING_RESERVATIONS)
 
 
 @dataclass
@@ -283,4 +339,40 @@ class PoolBudgetAdmission:
 
     def begin_pass(self) -> None:
         now = monotonic()
-        self.waits = {key: wait for key, wait in self.waits.items() if now < wait.retry_at}
+        self.waits = {
+            key: wait for key, wait in self.waits.items() if wait.reservation is not None or now < wait.retry_at
+        }
+
+    def reserve_permission(
+        self,
+        session: Session,
+        task: Task,
+        attempt: BudgetAttempt,
+        dispatch_id: UUID,
+        *,
+        database_now: Callable[[], datetime],
+    ) -> datetime | str | None | PendingBudgetReservation:
+        wait = self.waits.pop(dispatch_id, None)
+        if wait is not None and wait.reservation is not None:
+            reservation = wait.reservation
+            if (
+                wait.task_id == task.id
+                and wait.started_at == task.started_at
+                and reservation.prepared.attempt == attempt
+            ):
+                return finish_reservation(
+                    session,
+                    reservation.prepared,
+                    reservation.future.result(),
+                    database_now=database_now,
+                    current=task,
+                )
+
+        prepared = prepare_reservation(session, task, attempt, dispatch_id, database_now=database_now)
+        if isinstance(prepared, str):
+            return prepared
+        if not _reservation_slots.acquire(blocking=False):
+            return None
+        future = _reservation_workers.submit(request_prepared_reservation, prepared)
+        future.add_done_callback(lambda _: _reservation_slots.release())
+        return PendingBudgetReservation(prepared, future)

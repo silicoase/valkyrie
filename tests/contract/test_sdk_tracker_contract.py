@@ -541,6 +541,7 @@ INTERNAL_ROUTES = {
     ("/org/explore/options", "get"),
     ("/org/explore/runs", "get"),
     ("/secrets/usage", "get"),
+    ("/secrets/{name}/test-registry", "post"),
     ("/benchmarks/{benchmark_id}/archive", "post"),
     ("/benchmarks/{benchmark_id}/restore", "post"),
     ("/v1/benchmarks/{benchmark}/datasets/{name}/uploads", "get"),

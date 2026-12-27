@@ -36,7 +36,7 @@ from benchmark_service import (
     TargetedSnapshotSource,
     UnsupportedSandboxConfigError,
 )
-from benchmark_service.client import BenchmarkServiceError
+from benchmark_service.client import BenchmarkServiceError, BenchmarkServiceInvalidResponseError
 from benchmark_service.remote_grading import RemoteGradingAuthorization
 from benchmark_service.grading_spec import resolve_grading_spec
 from benchmark_service.sandbox.egress import resolve_allowed_addresses
@@ -73,6 +73,8 @@ from tracker.runtime.run_egress import (
     ScopedGateway,
 )
 from tracker.config import (
+    BenchmarkServiceDestination,
+    classify_benchmark_service_destination,
     ENVIRONMENT,
     EXTERNAL_SERVICE_GATEWAY_CREDIT_CAP_SECONDS,
     EXTERNAL_SERVICE_GATEWAY_CONTROL_TOKEN,
@@ -294,17 +296,40 @@ def _rejected_source(exc: BaseException, source: str | None) -> str | None:
     return ACCOUNT_REJECTION_SOURCE if isinstance(exc, SandboxAccountRejectedError) else source
 
 
-def _should_capture_task_failure(exc: BaseException) -> bool:
+def _egress_allows_host(policy: EgressPolicy, host: str) -> bool:
+    if policy == "*":
+        return True
+    if not policy:
+        return False
+    _, domains = resolve_allowed_addresses(policy)
+    return any(
+        host.endswith(domain[1:]) if domain.startswith("*.") else (host == domain or host.endswith(f".{domain}"))
+        for domain in domains
+    )
+
+
+def _should_capture_task_failure(
+    exc: BaseException,
+    *,
+    own_sandbox_account: bool,
+    custom_benchmark_service: bool = False,
+) -> bool:
+    if isinstance(exc, SandboxAccountRejectedError):
+        return not own_sandbox_account
     if is_agent_outcome(exc):
         return False
     if isinstance(exc, OutputArtifactError) and exc.missing:
+        return False
+    if custom_benchmark_service and (
+        isinstance(exc, BenchmarkServiceInvalidResponseError)
+        or (isinstance(exc, BenchmarkServiceError) and is_rejected_request(exc.status_code))
+    ):
         return False
     return not isinstance(
         exc,
         (
             VerifierResultError,
             UnsupportedSandboxConfigError,
-            SandboxAccountRejectedError,
             SandboxSourceRejectedError,
             SandboxImageBuildError,
             ArtifactCarryError,
@@ -1332,7 +1357,19 @@ async def _process_task_attempt(
                             "transient": failure.transient,
                         },
                     )
-                    if _should_capture_task_failure(exc):
+                    if _should_capture_task_failure(
+                        exc,
+                        own_sandbox_account=runs_on_own_sandbox_account(
+                            {"sandbox_provider_secret_name": start_benchmark_request.sandbox_provider_secret_name},
+                            org_id=org.id,
+                            org_name=org.name,
+                        ),
+                        custom_benchmark_service=start_benchmark_request.custom_benchmark_service is not None
+                        and classify_benchmark_service_destination(
+                            start_benchmark_request.benchmark_name, start_benchmark_request.custom_benchmark_service
+                        )
+                        == BenchmarkServiceDestination.CUSTOM,
+                    ):
                         with sentry_sdk.new_scope() as scope:
                             scope.set_tag("failure_category", failure.category.value)
                             scope.set_tag("failure_phase", phase.value)
@@ -2233,7 +2270,12 @@ async def _process_task_attempt(
                     except AgentRunFailedError as agent_error:
                         gateway_url = generation_gateway_url or resolved_secrets.get(MODEL_GATEWAY_URL)
                         gateway_host = urlsplit(gateway_url).hostname if gateway_url else None
-                        if gateway_host and not await sandbox_resolves(agent_sandbox, gateway_host):
+                        if (
+                            gateway_host
+                            and not run_access.secrets
+                            and _egress_allows_host(run_egress, gateway_host)
+                            and not await sandbox_resolves(agent_sandbox, gateway_host)
+                        ):
                             raise SandboxDNSResolutionError(
                                 f"Sandbox could not resolve the model gateway {gateway_host} after the agent failed"
                             ) from agent_error

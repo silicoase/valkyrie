@@ -288,7 +288,7 @@ def test_repository_raises_domain_errors(
     repository = project_repository.ProjectRepository(database_session)
 
     with pytest.raises(error_type, match=detail):
-        repository.limit_requests(project, "GET")
+        repository.limit_requests(project.org_id, project.id, "GET")
 
 
 @pytest.mark.parametrize("status", [404, 409])

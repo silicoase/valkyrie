@@ -16,7 +16,7 @@ from executor_protocol import (
 from tracker.clients.model_budget import budget_configured
 from tracker.database.models import ExecutorDispatch, ExecutorDispatchPayload
 from tracker.database.session import get_session
-from tracker.domain import BenchmarkStatus, FailureCategory
+from tracker.domain import BenchmarkStatus, CleanStopReason, FailureCategory
 from tracker.executor.control_protocol import (
     AckDispatchRequest,
     AckDispatchResponse,
@@ -295,7 +295,7 @@ def finish_dispatch(
     if dispatch.benchmark_id != benchmark.id:
         raise HTTPException(status_code=403)
     if dispatch.status == ExecutorDispatchStatus.FINISHED or (
-        dispatch.status == ExecutorDispatchStatus.FAILED and dispatch.failure_reason == "RUN_ERROR"
+        dispatch.status == ExecutorDispatchStatus.FAILED and dispatch.failure_reason in CleanStopReason
     ):
         return complete_response(session, FinishDispatchResponse(finished=True))
     if dispatch.status != ExecutorDispatchStatus.RUNNING or (

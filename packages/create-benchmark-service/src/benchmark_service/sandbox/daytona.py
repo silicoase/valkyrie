@@ -97,6 +97,7 @@ from benchmark_service.sandbox.types import (
     SandboxConnectionError,
     SandboxAccountRejectedError,
     SandboxRejectedError,
+    UnsupportedSandboxConfigError,
     SandboxCreateRequest,
     SandboxError,
     SandboxNotFoundError,
@@ -1491,6 +1492,10 @@ class DaytonaSandboxProvider(SandboxProvider):
         )
 
         match request.source:
+            case ImageSource(registry_auth=registry_auth) if registry_auth is not None:
+                raise UnsupportedSandboxConfigError(
+                    "Daytona v0 does not support private container registry credentials; use daytona_v2"
+                )
             case ImageSource() | DockerfileSource() as source:
                 try:
                     image = (

@@ -41,6 +41,7 @@ from tests.unit.services.task_execution_support import (
 )
 from tracker.scheduler.admission import SandboxQueueContext
 from tracker.executor.control_queue import QueueControl
+from tracker.runtime.run_egress import RunStageAccess
 from tracker.runtime.services import RuntimeServices
 from tracker.database.models import (
     ErrorResult,
@@ -1377,6 +1378,114 @@ class TestTaskExecutionRetry:
         )
 
         assert probed_hosts == ["external-gateway.example.com"]
+
+    @pytest.mark.description(
+        "The DNS rerun applies only when the run's network setup lets the sandbox reach the gateway."
+    )
+    @pytest.mark.parametrize(
+        ("egress_allowlist", "through_proxy", "probed"),
+        [
+            pytest.param([], False, True, id="open-network"),
+            pytest.param(["example.com"], False, True, id="parent-domain-allowed"),
+            pytest.param(["*.example.com"], False, True, id="wildcard-domain-allowed"),
+            pytest.param(["openrouter.ai"], False, False, id="gateway-not-allowed"),
+            pytest.param(["gateway.example.com"], True, False, id="egress-proxy"),
+        ],
+    )
+    async def test_dns_check_follows_the_run_network_setup(
+        self,
+        egress_allowlist: list[str],
+        through_proxy: bool,
+        probed: bool,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Any,
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+    ) -> None:
+        contract = contract.model_copy(update={"egress_allowlist": egress_allowlist})
+        start_benchmark_request, task_row, benchmark_id, control = create_task_environment(
+            contract,
+            control_postgres_session,
+            bound_controls,
+        )
+        monkeypatch.setattr(task_execution_module, "_SANDBOX_RETRY_DELAY_SECONDS", 0)
+        monkeypatch.setattr("tracker.services.tasks.execute.TaskLogBuffer.buffer_logs", Mock())
+
+        @asynccontextmanager
+        async def _mock_create_sandbox(*_args: Any, **_kwargs: Any) -> AsyncGenerator[AsyncMock, None]:
+            mock_sandbox = AsyncMock()
+            mock_sandbox.id = "mock-sandbox"
+            mock_sandbox.name = mock_sandbox.id
+            yield mock_sandbox
+
+        agent_calls = 0
+
+        async def _run_agent(*_args: Any, **kwargs: Any) -> tuple[None, float]:
+            nonlocal agent_calls
+            agent_calls += 1
+            if agent_calls == 1:
+                raise AgentRunFailedError("Permission denied\nTemporary failure in name resolution")
+            await finalize_agent_generation(
+                deadline_controller=kwargs["deadline_controller"],
+                on_external_service_finalized=kwargs["on_external_service_finalized"],
+            )
+            return None, 0.0
+
+        probed_hosts: list[str] = []
+
+        async def _sandbox_resolves(_sandbox: Any, host: str) -> bool:
+            probed_hosts.append(host)
+            return False
+
+        async def _mock_setup_task(*_args: Any, **_kwargs: Any) -> SetupTaskResponse:
+            return SetupTaskResponse(status="ok")
+
+        async def _mock_retrieve_task(*_args: Any, **_kwargs: Any) -> RetrieveTaskResponse:
+            response = make_retrieve_task_response(problem_path="/tmp/problem.txt")
+            egress = response.egress.model_copy(update={"run_through_proxy": through_proxy})
+            return response.model_copy(update={"egress": egress})
+
+        async def _mock_evaluate_instance(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {"status": "success", "score": 1.0}
+
+        @asynccontextmanager
+        async def _mock_proxy_stage(*_args: Any, **_kwargs: Any) -> AsyncGenerator[RunStageAccess]:
+            yield RunStageAccess(secrets=("proxy-token",))
+
+        monkeypatch.setattr(task_execution_module, "EGRESS_PROXY", Mock())
+        monkeypatch.setattr(task_execution_module.EgressProxy, "run_stage", _mock_proxy_stage)
+
+        monkeypatch.setattr("tracker.services.tasks.execute.create_sandbox", _mock_create_sandbox)
+        monkeypatch.setattr("tracker.services.tasks.execute.run_agent", _run_agent)
+        monkeypatch.setattr("tracker.services.tasks.execute.sandbox_resolves", _sandbox_resolves)
+        monkeypatch.setattr(
+            "tracker.services.tasks.execute.resolve_secrets",
+            AsyncMock(return_value={"MODEL_GATEWAY_URL": "https://gateway.example.com/v1"}),
+        )
+        monkeypatch.setattr(BenchmarkServiceClient, "setup_task", _mock_setup_task)
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", _mock_retrieve_task)
+        monkeypatch.setattr(BenchmarkServiceClient, "evaluate_instance", _mock_evaluate_instance)
+
+        tracked = TrackedTask(
+            run_process_task(start_benchmark_request, task_row, benchmark_id, runtime_services, control),
+            control,
+            task_row.started_at,
+        )
+        await tracked.run(
+            None,
+            (
+                await control.read(TaskRef(org_id=task_row.org_id, task_row_id=task_row.id, task_id=task_row.task_id))
+            ).task,
+        )
+
+        control_postgres_session.refresh(task_row)
+        error_results = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == task_row.id)).all()
+        assert probed_hosts == (["gateway.example.com"] if probed else [])
+        assert task_row.status == (TaskStatus.FINISHED if probed else TaskStatus.ERROR)
+        assert [(row.retry_scheduled, row.cause_code) for row in error_results] == [
+            (True, "sandbox_dns_resolution") if probed else (False, None)
+        ]
 
     @pytest.mark.description(
         (

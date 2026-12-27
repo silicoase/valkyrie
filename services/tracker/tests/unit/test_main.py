@@ -2269,6 +2269,48 @@ class TestTrackerAPI:
         delete_agent_copy.assert_not_awaited()
 
     @pytest.mark.description(
+        "A failing custom benchmark service returns 424, so it never counts as a Tracker server error."
+    )
+    @pytest.mark.parametrize("failing", ["health_check", "version", "verify_task_ids"])
+    @pytest.mark.parametrize(
+        "error",
+        [
+            BenchmarkServiceError("boom", status_code=500),
+            BenchmarkServiceUnauthenticatedError("Invalid key", status_code=401),
+        ],
+        ids=["failure", "unauthenticated"],
+    )
+    async def test_custom_benchmark_service_failure_returns_424(
+        self,
+        contract: AgentContractRequest,
+        database_session: Session,
+        monkeypatch: MonkeyPatch,
+        failing: str,
+        error: BenchmarkServiceError,
+    ) -> None:
+        _save_service(database_session, "https://bench.example.com")
+        monkeypatch.setattr(BenchmarkServiceClient, "health_check", AsyncMock())
+        monkeypatch.setattr(
+            BenchmarkServiceClient, "version", AsyncMock(return_value=SimpleNamespace(dataset_version_selection=False))
+        )
+        monkeypatch.setattr(BenchmarkServiceClient, failing, AsyncMock(side_effect=error))
+        request = StartBenchmarkRequest(
+            contract=contract,
+            benchmark_name="swebench",
+            sandbox_provider="daytona",
+            sandbox_provider_secret_name="provider-secret",
+        )
+
+        started = client.post("/start-benchmark", json=request.model_dump(mode="json"))
+        assert started.status_code == 424, started.text
+        if failing == "verify_task_ids":
+            fetched = client.post(
+                "/fetch-benchmark-tasks",
+                json={"benchmark_name": "swebench"},
+            )
+            assert fetched.status_code == 424, fetched.text
+
+    @pytest.mark.description(
         "Starting a run against an unreachable benchmark service returns 502 that names the service and closes its client."
     )
     async def test_start_benchmark_returns_502_when_benchmark_service_is_unreachable(

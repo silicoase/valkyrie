@@ -51,7 +51,7 @@ from tracker.scheduler.admissions import (
     retire_expired_grants,
     uncapped_budget_runs,
 )
-from tracker.services.model_budgets.admission import PoolBudgetAdmission, reserve_permission
+from tracker.services.model_budgets.admission import PoolBudgetAdmission
 from tracker.services.model_budgets.policy import (
     BudgetState,
     apply_claim_cycle_policies,
@@ -373,7 +373,7 @@ class PoolCoordinator:
                                     next_readiness = now + self.interval_seconds
                                 granted = await self.admit(lock.connection, context, cache, states=states)
                                 if granted < _ADMISSION_BATCH_SIZE:
-                                    await asyncio.sleep(self.interval_seconds)
+                                    await asyncio.sleep(next_readiness - asyncio.get_running_loop().time())
                         finally:
                             recovery.cancel()
                             await asyncio.gather(recovery, return_exceptions=True)
@@ -389,23 +389,21 @@ class PoolCoordinator:
             releases = ExecutorReleaseRepository(session)
             admission = releases.admission()
             if admission is None or admission.maintenance_target_sha is not None:
+                self._budget_admission.waits.clear()
                 return None
-            keys: set[str] = budget_policy_keys(repository, context.pool_id) if request_readiness else set()
-        states = (
-            preflight_budget_policies(keys, context.engine, wait_seconds=_POLICY_PREFLIGHT_SECONDS)
-            if request_readiness
-            else None
-        )
+            keys = budget_policy_keys(repository, context.pool_id)
+        states = preflight_budget_policies(keys, context.engine, wait_seconds=0)
         with Session(connection) as session:
             repository = SchedulerRepository(session)
             releases = ExecutorReleaseRepository(session)
             admission = releases.shared_admission()
             if admission is None or admission.maintenance_target_sha is not None:
+                self._budget_admission.waits.clear()
                 return None
             retire_expired_grants(session, context.pool_id)
             retire_abandoned_builds(session, context.pool_id, repository.database_now())
             repository.purge_stale_admission_candidates(context.pool_id)
-            if states is not None:
+            if request_readiness:
                 repository.request_readiness_checks(
                     context.pool_id,
                     limit=_READINESS_BATCH_SIZE,
@@ -507,6 +505,7 @@ class PoolCoordinator:
             releases = ExecutorReleaseRepository(session)
             admission = releases.admission()
             if admission is None or admission.maintenance_target_sha is not None:
+                self._budget_admission.waits.clear()
                 return 0
 
             def available_limit() -> int:
@@ -518,6 +517,7 @@ class PoolCoordinator:
             def claim_limit() -> int:
                 admission = releases.shared_admission()
                 if admission is None or admission.maintenance_target_sha is not None:
+                    self._budget_admission.waits.clear()
                     return 0
                 return available_limit()
 
@@ -531,8 +531,12 @@ class PoolCoordinator:
                 claim_limit=claim_limit,
                 can_start=can_start,
                 waits=self._budget_admission.waits,
-                reserve_permission=lambda task, attempt, dispatch_id, lock: reserve_permission(
-                    session, task, attempt, dispatch_id, database_now=repository.database_now, lock_current_task=lock
+                reserve_permission=lambda task, attempt, dispatch_id: self._budget_admission.reserve_permission(
+                    session,
+                    task,
+                    attempt,
+                    dispatch_id,
+                    database_now=repository.database_now,
                 ),
             )
             session.commit()

@@ -19,6 +19,7 @@ from tracker.database.models import (
     TaskStatus,
 )
 from tracker.database.session import database_call
+from tracker.domain import CleanStopReason
 from tracker.exceptions import TrackerServiceError
 from tracker.executor.control_queue import task_attempt_id
 from tracker.executor.dispatch_control import (
@@ -109,7 +110,9 @@ def apply_stop_benchmark(
         if active_tasks == 0:
             benchmark_row.status = BenchmarkStatus.STOPPED
             benchmark_row.finished_at = datetime.now(ZoneInfo("UTC"))
-            task_arns.extend(terminalize_active_dispatches(session, benchmark_row.id))
+            task_arns.extend(
+                terminalize_active_dispatches(session, benchmark_row.id, failure_reason=CleanStopReason.FORCE_STOPPED)
+            )
             repository.save(benchmark_row)
     elif task_ids is None and (
         stopped

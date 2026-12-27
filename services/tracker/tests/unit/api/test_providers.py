@@ -16,7 +16,7 @@ from main import app
 from tests.utils import TEST_ORG_ID
 from tracker import config
 from tracker.auth.identity import get_current_org
-from tracker.aws.secrets import SecretsManagerStore
+from tracker.aws.secrets import SecretBeingDeletedError, SecretsManagerStore
 from tracker.database.models import Org, OrgProviderSecret
 from tracker.exceptions import SecretConfigurationError, SecretNotFoundError
 from tracker.sandbox_cost import DaytonaUsageAccessError
@@ -407,4 +407,15 @@ def test_mapping_a_provider_to_a_malformed_secret_is_refused(
 
     assert response.status_code == 400
     assert expected in response.json()["detail"]
+    assert _client.get("/sandbox-providers").json() == {"providers": {}}
+
+
+@pytest.mark.description("Mapping a provider to a secret being deleted returns 409 without saving the mapping.")
+def test_mapping_a_provider_to_a_deleting_secret_returns_conflict(store: MagicMock) -> None:
+    store.get.side_effect = SecretBeingDeletedError("Secret 'default-daytona-v2' is being deleted.")
+
+    response = _client.put("/sandbox-providers/modal", json={"secret_name": "default-daytona-v2"})
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Secret 'default-daytona-v2' is being deleted."
     assert _client.get("/sandbox-providers").json() == {"providers": {}}

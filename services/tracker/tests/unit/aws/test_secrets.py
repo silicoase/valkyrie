@@ -335,6 +335,12 @@ async def test_describe_is_limited_to_tenant_non_kms_denials(
             SecretBeingDeletedError,
             "Wait for the deletion to finish",
         ),
+        (
+            "InvalidRequestException",
+            "You can't perform this operation on the secret because it was marked for deletion.",
+            SecretBeingDeletedError,
+            "Wait for the deletion to finish",
+        ),
     ],
 )
 async def test_get_reports_configuration_fix(code: str, detail: str, error_type: type[SecretsError], fix: str) -> None:
@@ -571,19 +577,25 @@ async def test_delete_removes_the_secret_without_recovery(error_code: str | None
 
 
 @pytest.mark.description("Putting a secret whose name is still being deleted reports that.")
-async def test_put_reports_a_name_still_being_deleted() -> None:
-    pending = ClientError(
-        {
-            "Error": {
-                "Code": "InvalidRequestException",
-                "Message": "a secret with this name is already scheduled for deletion",
-            }
-        },
-        "CreateSecret",
-    )
+@pytest.mark.parametrize(
+    ("operation", "message"),
+    [
+        (
+            "CreateSecret",
+            "You can't create this secret because a secret with this name is already scheduled for deletion.",
+        ),
+        ("CreateSecret", "Secret is being deleted"),
+        ("PutSecretValue", "You can't perform this operation on the secret because it was marked for deletion."),
+    ],
+    ids=["create-scheduled", "create-being-deleted", "replace-marked-for-deletion"],
+)
+async def test_put_reports_a_name_still_being_deleted(operation: str, message: str) -> None:
+    errors = {operation: ClientError({"Error": {"Code": "InvalidRequestException", "Message": message}}, operation)}
+    if operation == "PutSecretValue":
+        errors["CreateSecret"] = _client_error("ResourceExistsException", "CreateSecret")
 
     with pytest.raises(SecretBeingDeletedError):
-        await _store(FakeAsyncSecretsManagerClient(errors={"CreateSecret": pending})).put(_NAME, "value", tags={})
+        await _store(FakeAsyncSecretsManagerClient(errors=errors)).put(_NAME, "value", tags={})
 
 
 @pytest.mark.description(

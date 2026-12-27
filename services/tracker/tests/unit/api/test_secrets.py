@@ -72,6 +72,23 @@ def test_secret_writes_authorize_before_resolving_org(
     assert store.put.await_count == store.delete.await_count == int(admin)
 
 
+@pytest.mark.description("The registry check reads only the organization's saved secret and never returns its value.")
+@pytest.mark.parametrize("missing", [False, True])
+def test_registry_connection_uses_org_secret(store: MagicMock, missing: bool) -> None:
+    if missing:
+        store.get.side_effect = SecretNotFoundError("not found")
+    else:
+        store.get.return_value = "test-credential"
+
+    response = _client.post("/secrets/registry-example/test-registry")
+
+    assert response.status_code == (404 if missing else 200)
+    if not missing:
+        assert response.json()["ok"] is False
+    assert "test-credential" not in response.text
+    store.get.assert_awaited_once_with(f"{_PREFIX}registry-example")
+
+
 @pytest.fixture
 def store(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     secret_store = MagicMock(spec=SecretsManagerStore)
@@ -390,9 +407,13 @@ def test_only_org_admins_change_secrets(
 
     saved = _client.put("/secrets/daytona", json={"value": "v"})
     removed = _client.delete("/secrets/daytona")
+    store.get.return_value = "not-a-registry"
+    tested = _client.post("/secrets/registry-example/test-registry")
 
     expected = 200 if allowed else 403
     assert (saved.status_code, removed.status_code) == (expected, expected)
+    assert tested.status_code == expected
+    assert store.get.await_count == int(allowed)
     assert store.put.await_count == store.delete.await_count == int(allowed)
     if not allowed:
         assert "Only Valkyrie Admins of acme can change its secrets" in saved.json()["detail"]

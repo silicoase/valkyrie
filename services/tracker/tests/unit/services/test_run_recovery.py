@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import anyio
 import pytest
-from benchmark_service import SandboxNotFoundError, SandboxProvider, SandboxQuery
+from benchmark_service import SandboxAccountRejectedError, SandboxNotFoundError, SandboxProvider, SandboxQuery
 from benchmark_service.client import BenchmarkServiceClient
 from benchmark_service.sandbox import DaytonaProviderConfig
 from benchmark_service.schemas import FinalScoreResponse, RetrieveTaskResponse, VerifyTaskIdsResponse
@@ -4353,6 +4353,44 @@ class TestRunRecovery:
             f"Force stop could not list sandboxes for benchmark {benchmark_row.id}", level="error"
         )
 
+    @pytest.mark.description(
+        "A force stop the sandbox account rejects stops retrying and reaches Sentry only for a shared account."
+    )
+    @pytest.mark.parametrize("own_account", [True, False])
+    @pytest.mark.parametrize("rejected", ["delete_sandboxes", "delete_sandbox"])
+    async def test_rejected_account_ends_force_stop(
+        self,
+        example_benchmark_object: Benchmark,
+        aws_runtime: AWSRuntime,
+        monkeypatch: MonkeyPatch,
+        own_account: bool,
+        rejected: str,
+    ) -> None:
+        error = SandboxAccountRejectedError("Token not found")
+        provider = MockReleasingSandboxProvider(_NEVER_RELEASED)
+        rejecting = AsyncMock(side_effect=error)
+        monkeypatch.setattr(provider, rejected, rejecting)
+        monkeypatch.setattr(DaytonaProviderConfig, "create_provider", Mock(return_value=provider))
+        monkeypatch.setattr(sandbox_teardown_module, "runs_on_own_sandbox_account", lambda *_a, **_k: own_account)
+        capture = Mock()
+        monkeypatch.setattr(sandbox_teardown_module.sentry_sdk, "capture_exception", capture)
+        capture_message = Mock()
+        monkeypatch.setattr(sandbox_teardown_module.sentry_sdk, "capture_message", capture_message)
+        runtime = CloudRuntimeFactory.create_runtime(aws_runtime, sandbox_provider_secret_name="provider-secret")
+
+        await force_stop_sandboxes(example_benchmark_object, runtime, self._test_org)
+
+        rejecting.assert_awaited_once()
+        capture_message.assert_not_called()
+        assert [call.args for call in capture.call_args_list] == ([] if own_account else [(error,)])
+        with pytest.raises(SandboxAccountRejectedError):
+            await force_stop_sandboxes(example_benchmark_object, runtime, self._test_org, strict=True)
+        if rejected == "delete_sandbox":
+            with pytest.raises(SandboxAccountRejectedError):
+                await sandbox_teardown_module.cleanup_stopped_attempts(
+                    example_benchmark_object, runtime, self._test_org, {provider.sandbox_id}, set()
+                )
+
     @pytest.mark.description("A provider failure is logged after the database force stop has already committed.")
     async def test_force_stop_provider_failure_does_not_change_database_result(
         self,
@@ -4924,7 +4962,7 @@ def test_monitor_stop_receipt_requires_every_task_sandbox_absent(
 
 
 @pytest.mark.description("A provider failure on a guarded stop can retry the same attempt.")
-@pytest.mark.parametrize("failed_phase", ["capture", "delete"])
+@pytest.mark.parametrize("failed_phase", ["capture", "delete", "rejected"])
 def test_guarded_stop_provider_failure_can_retry_same_attempt(
     database_session: Session,
     example_benchmark_object: Benchmark,
@@ -4939,7 +4977,8 @@ def test_guarded_stop_provider_failure_can_retry_same_attempt(
     captured = [Mock(id="original-sandbox")]
     capture = AsyncMock(return_value=captured)
     stop = AsyncMock()
-    failure = sandbox_teardown_module.ForceStopError("sensitive provider diagnostic")
+    error_type = SandboxAccountRejectedError if failed_phase == "rejected" else sandbox_teardown_module.ForceStopError
+    failure = error_type("sensitive provider diagnostic")
     if failed_phase == "capture":
         capture.side_effect = [failure, captured]
     else:

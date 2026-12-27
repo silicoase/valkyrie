@@ -36,6 +36,24 @@ workdir = "/app"
 command = "bash /app/.setup/apply.sh"
 ```
 
+## Pull private container images
+
+- In **Settings → Container Registries**, choose **Add registry** and enter the host, username, and a read-only registry token. Or run the following command and enter the token at the hidden prompt:
+
+  ```bash
+  valkyrie registry add --registry ghcr.io --username REGISTRY_USERNAME
+  ```
+
+  Replace `REGISTRY_USERNAME` with the username for the registry token.
+
+- To check the saved credentials before starting a run, select **Test connection** next to the registry or use the CLI. The check does not verify access to a specific image.
+
+  ```bash
+  valkyrie registry test registry-ghcr-io
+  ```
+
+- On sandbox providers that support private registries, keep the default secret name to use credentials automatically for images from that host. For a custom name, set `registry_secret` alongside `docker_image` in `task.toml`.
+
 ## Start a task from a sandbox snapshot
 
 Set `snapshot` in `[environment]` instead of an image or a Dockerfile. `snapshot_target` optionally picks the Daytona target that holds it.

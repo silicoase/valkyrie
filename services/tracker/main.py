@@ -14,7 +14,7 @@ from uuid import UUID, uuid4, uuid5
 import httpx
 import logfire
 import sentry_sdk
-from benchmark_service import BenchmarkServiceClient
+from benchmark_service import BenchmarkServiceClient, SandboxAccountRejectedError
 from benchmark_service.client import BenchmarkServiceError, BenchmarkServiceUnauthenticatedError
 from benchmark_service.schemas import DatasetVersion as BenchmarkDatasetVersion
 from benchmark_service.schemas import ResolveDatasetResponse, VerifyTaskIdsResponse
@@ -930,26 +930,41 @@ async def benchmark_service_error_handler(request: Request, exc: BenchmarkServic
 
 
 async def _monitoring_rules(
-    benchmark_service: BenchmarkServiceClient, task_ids: list[str], dataset: str | None
+    benchmark_service: BenchmarkServiceClient, task_ids: list[str], dataset: str | None, failure_status: int
 ) -> RunMonitoringRules | None:
     try:
         rules = await benchmark_service.monitoring_requirements(task_ids, dataset=dataset)
     except BenchmarkServiceError as exc:
         if exc.status_code == 404:
             return None
-        raise HTTPException(status_code=502, detail="Failed to read the benchmark's monitoring rules") from exc
+        raise HTTPException(
+            status_code=failure_status, detail="Failed to read the benchmark's monitoring rules"
+        ) from exc
     return RunMonitoringRules(**rules.model_dump())
 
 
-def _verify_task_ids_failure(benchmark_name: str, exc: Exception) -> HTTPException:
+def _service_failure_status(benchmark_name: str, service_url: str | None) -> int:
+    destination = classify_benchmark_service_destination(benchmark_name, service_url)
+    return 424 if destination == BenchmarkServiceDestination.CUSTOM else 502
+
+
+def _service_authentication_failure(
+    benchmark_name: str, exc: BenchmarkServiceUnauthenticatedError, failure_status: int
+) -> HTTPException:
+    logger.warning("Benchmark service authentication failed for %s: %s", benchmark_name, exc)
+    return HTTPException(status_code=failure_status, detail="Benchmark service authentication failed")
+
+
+def _verify_task_ids_failure(benchmark_name: str, exc: Exception, failure_status: int) -> HTTPException:
     if isinstance(exc, BenchmarkServiceError) and is_rejected_request(exc.status_code):
         logger.warning("Benchmark service rejected the task ids for %s: %s", benchmark_name, exc)
         return HTTPException(
             status_code=400,
             detail=exc.detail if isinstance(exc.detail, str) else "Benchmark service rejected the task IDs",
         )
-    logger.error("Failed to verify task ids for %s", benchmark_name, exc_info=exc)
-    return HTTPException(status_code=502, detail="Failed to verify task ids")
+    log = logger.error if failure_status >= 500 else logger.warning
+    log("Failed to verify task ids for %s", benchmark_name, exc_info=exc)
+    return HTTPException(status_code=failure_status, detail="Failed to verify task ids")
 
 
 _MAX_VALIDATION_ERROR_DEPTH = 32
@@ -1392,6 +1407,7 @@ async def _resolve_dataset_version(
     benchmark_name: str,
     dataset: str,
     dataset_version: str | None,
+    failure_status: int,
 ) -> ResolveDatasetResponse | None:
     try:
         try:
@@ -1415,8 +1431,9 @@ async def _resolve_dataset_version(
     except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
         if isinstance(exc, BenchmarkServiceError) and exc.status_code == 403:
             raise
-        logger.exception("Failed to select dataset version for %s", benchmark_name)
-        raise HTTPException(status_code=502, detail="Failed to select dataset version") from exc
+        log = logger.error if failure_status >= 500 else logger.warning
+        log("Failed to select dataset version for %s: %s", benchmark_name, exc, exc_info=exc)
+        raise HTTPException(status_code=failure_status, detail="Failed to select dataset version") from exc
 
 
 async def _verify_through_benchmark_service(
@@ -1425,6 +1442,7 @@ async def _verify_through_benchmark_service(
     benchmark_service = request.benchmark_service_client(
         restrict_custom_destination=execution_request.restrict_custom_destination
     )
+    failure_status = _service_failure_status(request.benchmark_name, request.custom_benchmark_service)
 
     try:
         try:
@@ -1434,23 +1452,27 @@ async def _verify_through_benchmark_service(
                 benchmark_service,
             )
             await benchmark_service.health_check()
-        except BenchmarkServiceUnauthenticatedError:
-            raise
+        except BenchmarkServiceUnauthenticatedError as exc:
+            raise _service_authentication_failure(request.benchmark_name, exc, failure_status) from exc
         except httpx.ConnectError as exc:
             raise HTTPException(
-                status_code=502,
+                status_code=failure_status,
                 detail=f"Benchmark service '{request.benchmark_name}' is not reachable",
             ) from exc
         except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
             logger.warning("Benchmark service health check failed for %s: %s", request.benchmark_name, exc)
             raise HTTPException(
-                status_code=502,
+                status_code=failure_status,
                 detail=f"Benchmark service '{request.benchmark_name}' failed health check",
             ) from exc
 
         try:
             resolved_dataset = await _resolve_dataset_version(
-                benchmark_service, request.benchmark_name, request.dataset or "default", request.dataset_version
+                benchmark_service,
+                request.benchmark_name,
+                request.dataset or "default",
+                request.dataset_version,
+                failure_status,
             )
             if resolved_dataset is not None:
                 execution_request.dataset = resolved_dataset.dataset
@@ -1462,14 +1484,13 @@ async def _verify_through_benchmark_service(
                 task_ids=request.task_ids, slice_str=request.slice_str, dataset=execution_request.dataset
             )
         except BenchmarkServiceUnauthenticatedError as exc:
-            logger.warning("Benchmark service authentication failed for %s: %s", request.benchmark_name, exc)
-            raise HTTPException(status_code=502, detail="Benchmark service authentication failed") from exc
+            raise _service_authentication_failure(request.benchmark_name, exc, failure_status) from exc
         except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
-            raise _verify_task_ids_failure(request.benchmark_name, exc) from exc
+            raise _verify_task_ids_failure(request.benchmark_name, exc, failure_status) from exc
 
         if execution_request.monitoring is not None:
             execution_request.monitoring_rules = await _monitoring_rules(
-                benchmark_service, verify_response.task_ids, execution_request.dataset
+                benchmark_service, verify_response.task_ids, execution_request.dataset, failure_status
             )
     finally:
         try:
@@ -2179,7 +2200,10 @@ async def fetch_benchmark_tasks(
             await benchmark_service.close()
     except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
         logger.warning("Failed to fetch task ids from benchmark service %s: %s", request.benchmark_name, exc)
-        raise HTTPException(status_code=502, detail="Failed to fetch task ids from benchmark service") from exc
+        raise HTTPException(
+            status_code=_service_failure_status(request.benchmark_name, request.custom_benchmark_service),
+            detail="Failed to fetch task ids from benchmark service",
+        ) from exc
 
 
 @app.get(
@@ -2718,7 +2742,7 @@ async def stop_benchmark(
                     await force_stop_sandboxes(
                         benchmark_row, runtime, org, task_ids=legacy_task_ids, sandboxes=sandboxes, strict=True
                     )
-                except ForceStopError:
+                except (ForceStopError, SandboxAccountRejectedError):
                     return False
             return True
 
@@ -2883,7 +2907,7 @@ async def _confirm_managed_stop(
             await force_stop_sandboxes(benchmark_row, runtime, org, strict=True, attempts={task_id: attempt_id})
         except SandboxNotObserved:
             return attempt_id != stop.required_id
-        except ForceStopError:
+        except (ForceStopError, SandboxAccountRejectedError):
             return False
         return True
 
@@ -3477,10 +3501,18 @@ async def retry_or_resume_benchmark(
                     task_ids=verified_task_ids, slice_str=None, dataset=preparation.dataset
                 )
                 verified_task_ids = verified.task_ids
-            except BenchmarkServiceUnauthenticatedError:
-                raise
+            except BenchmarkServiceUnauthenticatedError as exc:
+                raise _service_authentication_failure(
+                    preparation.benchmark_name,
+                    exc,
+                    _service_failure_status(preparation.benchmark_name, preparation.service_url),
+                ) from exc
             except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
-                raise _verify_task_ids_failure(preparation.benchmark_name, exc) from exc
+                raise _verify_task_ids_failure(
+                    preparation.benchmark_name,
+                    exc,
+                    _service_failure_status(preparation.benchmark_name, preparation.service_url),
+                ) from exc
             finally:
                 await service.close()
         else:
@@ -3731,10 +3763,11 @@ async def _service_regrade(
         sandbox_provider=arguments.sandbox_provider,
         pin_public_ips=pin_public_ips,
     )
+    failure_status = _service_failure_status(source.run.name, source.run.custom_benchmark_service)
     try:
         await _wake_hosted_service(source.run.name, source.run.custom_benchmark_service, service)
         resolved_dataset = await _resolve_dataset_version(
-            service, source.run.name, request.dataset, request.dataset_version
+            service, source.run.name, request.dataset, request.dataset_version, failure_status
         )
         dataset = resolved_dataset.dataset if resolved_dataset is not None else request.dataset
         dataset_version = resolved_dataset.version if resolved_dataset is not None else None
@@ -3748,10 +3781,10 @@ async def _service_regrade(
                 pin_public_ips=pin_public_ips,
             )
         verified = await service.verify_task_ids(task_ids=source.tasks.task_ids, slice_str=None, dataset=dataset)
-    except BenchmarkServiceUnauthenticatedError:
-        raise
+    except BenchmarkServiceUnauthenticatedError as exc:
+        raise _service_authentication_failure(source.run.name, exc, failure_status) from exc
     except (BenchmarkServiceError, httpx.HTTPError, ValueError) as exc:
-        raise _verify_task_ids_failure(source.run.name, exc) from exc
+        raise _verify_task_ids_failure(source.run.name, exc, failure_status) from exc
     finally:
         await service.close()
     missing = sorted(set(source.tasks.task_ids) - set(verified.task_ids))

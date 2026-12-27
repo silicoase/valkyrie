@@ -56,6 +56,7 @@ from benchmark_service.sandbox.types import (
     ImageSource,
     MAX_SANDBOX_LIFETIME_SECONDS,
     MissingSandboxConfigError,
+    RegistryAuth,
     Resources,
     Sandbox,
     SandboxAccountRejectedError,
@@ -71,6 +72,7 @@ from benchmark_service.sandbox.types import (
     SandboxRejectedError,
     SandboxSource,
     SavedCheckpoint,
+    UnsupportedSandboxConfigError,
     SnapshotSource,
     provider_details,
     validate_command_env,
@@ -228,6 +230,11 @@ def _error(exc: DaytonaError | httpx.HTTPError, what: str) -> SandboxError:
         status, code, detail = exc.response.status_code, _error_code(exc.response), exc.response.text
     else:
         return SandboxConnectionError(f"{what}: {exc}")
+    if status == 401:
+        return SandboxAccountRejectedError(
+            f"{what}: Daytona v2 rejected the account credentials. "
+            "Check DAYTONA_V2_API_KEY in your sandbox provider secret."
+        )
     if status == 402 or code in _ACCOUNT_REJECTED_CODES:
         return SandboxAccountRejectedError(f"{what}: Daytona v2 rejected the account: {code or status}")
     if code in _REJECTED_CODES:
@@ -749,6 +756,7 @@ class DaytonaV2SandboxProvider(SandboxProvider):
             timeout=60.0,
         )
         self._regions: tuple[str, str] | None = None
+        self._registry_locks: dict[str, asyncio.Lock] = {}
 
     async def _placement(self, deadline: float) -> tuple[str, str]:
         if self._regions is None:
@@ -778,7 +786,30 @@ class DaytonaV2SandboxProvider(SandboxProvider):
             checkpoints=frozenset(CheckpointKind),
             checkpoint_listing=frozenset({CheckpointKind.MEMORY}),
             fork=True,
+            private_registries=True,
         )
+
+    async def _configure_registry(self, auth: RegistryAuth, deadline: float) -> None:
+        async with self._registry_locks.setdefault(auth.registry, asyncio.Lock()):
+            payload = {"kind": auth.kind, "username": auth.username}
+            if auth.password is not None:
+                payload["password"] = auth.password
+
+            async def put() -> httpx.Response:
+                response = await self._http.put(f"/registries/{quote(auth.registry, safe='')}", json=payload)
+                return response.raise_for_status()
+
+            try:
+                await _patient(put, deadline)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code == 403:
+                    raise UnsupportedSandboxConfigError(
+                        f"Daytona v2 denied permission to configure registry {auth.registry!r}. "
+                        "Grant registry write access to DAYTONA_V2_API_KEY or pre-configure the registry in Daytona."
+                    ) from exc
+                raise _error(exc, f"configure registry {auth.registry}") from exc
+            except httpx.HTTPError as exc:
+                raise _error(exc, f"configure registry {auth.registry}") from exc
 
     async def list_checkpoints(self, kind: CheckpointKind, name_prefix: str) -> AsyncIterator[SavedCheckpoint]:
         if kind != CheckpointKind.MEMORY:
@@ -816,7 +847,9 @@ class DaytonaV2SandboxProvider(SandboxProvider):
                 return snapshot
             case Checkpoint(provider="daytona_v2", kind=CheckpointKind.FILES, ref=ref):
                 return ref
-            case ImageSource(image=image):
+            case ImageSource(image=image, registry_auth=registry_auth):
+                if registry_auth is not None:
+                    await self._configure_registry(registry_auth, deadline)
                 submitted: Callable[[], Awaitable[Image]] = partial(
                     self._client.images.pull, image, region=region, wait=False
                 )
@@ -840,6 +873,8 @@ class DaytonaV2SandboxProvider(SandboxProvider):
         except RequestTimeoutError as exc:
             raise SandboxBuildError("Daytona v2 image was not ready in time") from exc
         except DaytonaError as exc:
+            if exc.status_code == 400 and isinstance(source, DockerfileSource):
+                raise _build_error(f"Daytona v2 rejected the Dockerfile: {exc}", str(exc)) from exc
             raise _error(exc, "register image") from exc
         if built.status != "ready":
             raise _build_error(f"Daytona v2 image {built.id} failed: {built.error}", built.error or "")

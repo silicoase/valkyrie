@@ -370,6 +370,11 @@ def _project(session: Session, org_id: UUID, project_id: UUID, lock: bool = Fals
     return project
 
 
+def _require_unarchived(project: Project) -> None:
+    if project.archived_at is not None:
+        raise HTTPException(status_code=409, detail="Project is archived")
+
+
 def _commit(session: Session, project: Project) -> ProjectRecord:
     try:
         session.commit()
@@ -423,7 +428,7 @@ def save_project(
 @app.post(
     "/orgs/{org_id}/projects/{project_id}/archive",
     dependencies=[Depends(machine_caller)],
-    description="Archive a project at the time sent unless it is archived already. Turn off its active Gateway keys.",
+    description="Archive the project, deny pending limit and key requests, and turn off active Gateway keys.",
 )
 def archive_project(
     org_id: UUID,
@@ -437,6 +442,13 @@ def archive_project(
         if project.archived_at is None:
             project.archived_at = body.archived_at
             _queue_active_keys(session, project_id, GatewayKeyOperation.ARCHIVE)
+            decided_at = datetime.now(UTC)
+            for request_type in (ProjectLimitRequest, ProjectKeyRequest):
+                _ = session.execute(
+                    update(request_type)
+                    .where(request_type.project_id == project_id, request_type.status == LimitRequestStatus.PENDING)
+                    .values(status=LimitRequestStatus.DENIED, decided_at=decided_at)
+                )
         _send_archived(session, project, True)
         result = _commit(session, project)
     background.add_task(push_key_changes, bound, project_id)
@@ -594,8 +606,7 @@ def set_gateway_request(
 def _binding_key(session: Session, project: Project, key_id: UUID | None) -> ProjectKey | None:
     key = session.get(ProjectKey, key_id) if key_id is not None else None
     if key is not None:
-        if project.archived_at is not None:
-            raise HTTPException(status_code=409, detail="Project is archived")
+        _require_unarchived(project)
         _require_bound_root_key(project, key)
     return key
 
@@ -907,7 +918,7 @@ def _save_limit(
         404: {"model": dict[str, str], "description": "No live project with that ID exists in this organization."},
         409: {
             "model": dict[str, str],
-            "description": "The organization has reached its daily or pending request quota.",
+            "description": "The project is archived or the org has reached its daily or pending request quota.",
         },
     },
 )
@@ -919,8 +930,7 @@ def file_limit_request(
     background: BackgroundTasks,
 ) -> LimitRequestRecord:
     with Session(bound) as session:
-        within_auto_approve_limit = body.limit_dollars <= AUTO_APPROVE_LIMIT_DOLLARS
-        _ = _project(session, org_id, project_id, lock=within_auto_approve_limit)
+        _require_unarchived(_project(session, org_id, project_id, lock=True))
         if bound.dialect.name == "postgresql":
             _ = session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": f"limit-requests:{org_id}"}
@@ -940,7 +950,7 @@ def file_limit_request(
             is not None
         ):
             raise HTTPException(status_code=409, detail="Resolve a pending limit request before filing another")
-        previous = session.get(ProjectLimit, project_id) if within_auto_approve_limit else None
+        previous = session.get(ProjectLimit, project_id) if body.limit_dollars <= AUTO_APPROVE_LIMIT_DOLLARS else None
         auto_approve = previous is not None and body.limit_dollars > previous.limit_dollars
         item = ProjectLimitRequest(
             id=uuid4(),
@@ -983,8 +993,14 @@ def list_limit_requests(
 @app.post(
     "/orgs/{org_id}/projects/{project_id}/limit-requests/{request_id}/approve",
     dependencies=[Depends(machine_caller)],
-    description="Approve a pending limit request and save its limit as `PUT .../limit` does. "
-    "Returns 404 for an unknown request and 409 when already decided or no longer a raise.",
+    description="Approve a pending limit request and save its limit as `PUT .../limit` does.",
+    responses={
+        404: {"model": dict[str, str], "description": "The request is not on this project."},
+        409: {
+            "model": dict[str, str],
+            "description": "The project is archived, the request is decided, or the limit would not increase.",
+        },
+    },
 )
 def approve_limit_request(
     org_id: UUID,
@@ -1050,10 +1066,12 @@ def queue_limit_requests(
 def _decide(
     session: Session, org_id: UUID, project_id: UUID, request_id: UUID, status: LimitRequestStatus, body: LimitDecision
 ) -> ProjectLimitRequest:
-    _ = _project(session, org_id, project_id, lock=status == LimitRequestStatus.APPROVED)
+    project = _project(session, org_id, project_id, lock=status == LimitRequestStatus.APPROVED)
     item = session.get(ProjectLimitRequest, request_id)
     if item is None or item.project_id != project_id:
         raise HTTPException(status_code=404, detail=f"Limit request '{request_id}' not found")
+    if status == LimitRequestStatus.APPROVED:
+        _require_unarchived(project)
     pending = update(ProjectLimitRequest).where(
         ProjectLimitRequest.id == request_id, ProjectLimitRequest.status == LimitRequestStatus.PENDING
     )
@@ -1142,7 +1160,10 @@ def delete_raw_key_link(
     "Automatic approval requires the request and existing project limit to be at most $500.",
     responses={
         404: {"description": "The project is not in this org."},
-        409: {"description": "The project already has a Gateway key or the requested key ID is taken."},
+        409: {
+            "model": dict[str, str],
+            "description": "The project is archived, already has a Gateway key or the requested key ID is taken.",
+        },
         500: {"description": "Secrets Manager refused the secret before approval."},
         503: {"description": "Gateway authentication is not configured or Secrets Manager is unavailable."},
     },
@@ -1157,6 +1178,7 @@ def file_key_request(
 ) -> LimitRequestRecord:
     with Session(bound) as session:
         project = _project(session, org_id, project_id, lock=True)
+        _require_unarchived(project)
         requests = select(ProjectKeyRequest).where(ProjectKeyRequest.project_id == project_id)
         if initial_only:
             if project.gateway_request_id is not None:
@@ -1235,7 +1257,11 @@ def _key_request_record(item: ProjectKeyRequest) -> KeyRequestRecord:
     "The key ID is the request ID.\n\nApproval commits before Gateway synchronization. Failed writes stay queued for retry.",
     responses={
         404: {"description": "The request is not on this project."},
-        409: {"description": "The request is decided, the key ID is in use, or the initial limit cannot be set."},
+        409: {
+            "model": dict[str, str],
+            "description": "The project is archived, the request is decided, the key ID is in use, "
+            "or the initial limit cannot be set.",
+        },
         500: {"description": "Secrets Manager refused the secret before approval."},
         503: {"description": "Gateway authentication is not configured or Secrets Manager is unavailable."},
     },
@@ -1313,6 +1339,7 @@ def _approve_key_request(
     if body is None and item.status != LimitRequestStatus.PENDING:
         return item
     _require_pending(item)
+    _require_unarchived(project)
     if project.gateway_key_id is not None:
         raise HTTPException(status_code=409, detail="Project already has a Gateway key")
     if session.get(ProjectKey, request_id) is not None:
@@ -1339,9 +1366,7 @@ def _approve_key_request(
     )
     session.add(key)
     _decided(item, LimitRequestStatus.APPROVED, body or LimitDecision())
-    queue_key_change(
-        key, GatewayKeyOperation.ARCHIVE if project.archived_at is not None else GatewayKeyOperation.ACTIVATE
-    )
+    queue_key_change(key, GatewayKeyOperation.ACTIVATE)
     project.gateway_key_id = request_id
     session.commit()
     push_key_changes(bound, project_id)
@@ -1690,8 +1715,7 @@ def _held_by_gateway(client: GatewayClient, key_id: UUID, secret: str | None) ->
 
 
 def _require_approved_project(session: Session, project: Project) -> None:
-    if project.archived_at is not None:
-        raise HTTPException(status_code=409, detail="Project is archived")
+    _require_unarchived(project)
     if project.gateway_key_id is None:
         raise HTTPException(status_code=409, detail="Project is not approved")
     root = session.get(ProjectKey, project.gateway_key_id)

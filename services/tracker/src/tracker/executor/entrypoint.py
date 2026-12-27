@@ -24,6 +24,7 @@ from executor_protocol import (
 )
 
 from tracker.config import ENVIRONMENT
+from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.executor.control_client import CONTROL_TIMEOUT, ControlClient
 from tracker.executor.control_protocol import (
     AckDispatchRequest,
@@ -204,6 +205,9 @@ async def _run_dispatch(dispatch_id: UUID, watchdog: DeadlineChannel, shutdown_s
                     if not work.done():
                         work.cancel()
                         await asyncio.gather(work, return_exceptions=True)
+            except ExecutionAuthorityRevoked:
+                logger.info("Executor dispatch %s lost authority; exiting cleanly", dispatch_id)
+                return
             except asyncio.CancelledError:
                 record_dispatch_cancellation(context)
                 raise
@@ -265,7 +269,8 @@ def main() -> None:
         pass
     except Exception as error:
         capture_runner_failure(error, str(dispatch_id))
-        raise
+        logger.exception("Executor dispatch %s failed", dispatch_id)
+        raise SystemExit(1) from error
     finally:
         loop.remove_signal_handler(signal.SIGTERM)
         loop.close()

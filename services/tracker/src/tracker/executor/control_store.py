@@ -75,7 +75,7 @@ def authenticated_invocation(request: Request) -> Invocation:
 
 def require_invocation_key(digest: bytes | None, invocation_key: str) -> None:
     if digest is None or not compare_digest(digest, invocation_digest(invocation_key)):
-        raise HTTPException(status_code=403)
+        raise ExecutionAuthorityRevoked("Dispatch invocation authority was revoked")
 
 
 def verify_invocation(
@@ -83,10 +83,15 @@ def verify_invocation(
 ) -> None:
     if invocation.dispatch_id != ref.dispatch_id:
         raise HTTPException(status_code=403)
-    require_invocation_key(
-        ExecutorDispatchRepository(session).invocation_key_digest(ref.dispatch_id, ref.benchmark_id, pool_id),
-        invocation.invocation_key,
-    )
+    repository = ExecutorDispatchRepository(session)
+    dispatch = repository.get_current(ref.dispatch_id)
+    if dispatch is None:
+        raise ExecutionAuthorityRevoked("Dispatch invocation authority was revoked")
+    require_invocation_key(dispatch.invocation_key_digest, invocation.invocation_key)
+    if dispatch.benchmark_id != ref.benchmark_id or (
+        pool_id is not None and repository.invocation_key_digest(ref.dispatch_id, ref.benchmark_id, pool_id) is None
+    ):
+        raise HTTPException(status_code=403)
 
 
 def require_dispatch_owner(
@@ -101,7 +106,7 @@ def require_dispatch_owner(
     repository = ExecutorDispatchRepository(session)
     dispatch = repository.lock(dispatch_id, shared=shared) if lock else repository.get_current(dispatch_id)
     if dispatch is None:
-        raise HTTPException(status_code=403)
+        raise ExecutionAuthorityRevoked("Dispatch invocation authority was revoked")
     require_invocation_key(dispatch.invocation_key_digest, invocation_key)
     if require_live and not dispatch_is_live(dispatch, repository.clock_timestamp):
         raise ExecutionAuthorityRevoked("Dispatch authority expired")

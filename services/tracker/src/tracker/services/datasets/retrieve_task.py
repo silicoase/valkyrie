@@ -166,7 +166,9 @@ def retrieve_task_response(task_dir: Path, config: TaskConfig) -> TaskFolderResp
     )
 
 
-def with_image_user(response: TaskFolderResponse, user: str, source: DockerfileSource) -> TaskFolderResponse:
+def with_image_user(
+    response: TaskFolderResponse, user: str, source: DockerfileSource | ImageSource
+) -> TaskFolderResponse:
     return response.model_copy(
         update={
             "source": source,

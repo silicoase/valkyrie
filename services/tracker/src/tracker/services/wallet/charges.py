@@ -33,7 +33,10 @@ def _save_charges(bind: Engine, org: Org, now: datetime, bills: list[RunBill]) -
     try:
         with Session(bind) as session:
             WalletRepository(session).replace_charges(
-                [bill.run.id for bill in bills], [charge for bill in bills for charge in _charges(bill, org, now)]
+                org.id,
+                [bill.run.id for bill in bills],
+                [charge for bill in bills for charge in _charges(bill, org, now)],
+                now,
             )
         return {}
     except DataError as error:

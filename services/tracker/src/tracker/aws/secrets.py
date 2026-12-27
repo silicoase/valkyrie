@@ -26,10 +26,17 @@ logger = logging.getLogger(__name__)
 
 _LIST_PAGE_SIZE = 100
 _SECRET_POLICY_ACTIONS = ["secretsmanager:PutResourcePolicy", "secretsmanager:DeleteResourcePolicy"]
+_DELETION_STATES = ("marked for deletion", "scheduled for deletion", "being deleted")
 
 
 def _error_code(error: ClientError) -> str:
     return error.response.get("Error", {}).get("Code", "")
+
+
+def _is_being_deleted(error: ClientError) -> bool:
+    return _error_code(error) == "InvalidRequestException" and any(
+        state in error.response.get("Error", {}).get("Message", "").lower() for state in _DELETION_STATES
+    )
 
 
 @dataclass(frozen=True)
@@ -126,10 +133,7 @@ class SecretsManagerStore:
                         f"If it isn't set, {set_instruction[0].lower()}{set_instruction[1:]} "
                         "Otherwise this is a Valkyrie problem and has been reported."
                     ) from error
-                if error_code == "InvalidRequestException" and any(
-                    state in error.response.get("Error", {}).get("Message", "").lower()
-                    for state in ("scheduled for deletion", "being deleted")
-                ):
+                if _is_being_deleted(error):
                     raise SecretBeingDeletedError(
                         f"Secret '{display}' is being deleted. Wait for the deletion to finish, then "
                         f"{set_instruction[0].lower()}{set_instruction[1:]}"
@@ -176,7 +180,7 @@ class SecretsManagerStore:
                         ResourcePolicy=json.dumps({"Version": "2012-10-17", "Statement": guards}),
                     )
             except ClientError as error:
-                if _error_code(error) == "InvalidRequestException" and "scheduled for deletion" in str(error):
+                if _is_being_deleted(error):
                     raise SecretBeingDeletedError(
                         f"Secret '{secret_display_name(name)}' is still being deleted"
                     ) from error

@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, col, select
 
 from tracker.database.models import Benchmark, ExecutorDispatch, ExecutorDispatchPayload, ExecutorDispatchStatus
 from tracker.database.session import get_session
+from tracker.domain import CleanStopReason
 from tracker.types import ModelBudgetDispatchScope
 
 _ACTIVE_DISPATCH_STATUSES = (ExecutorDispatchStatus.QUEUED, ExecutorDispatchStatus.RUNNING)
@@ -132,7 +133,12 @@ class ExecutorDispatchRepository:
         )
 
     def terminalize_active(
-        self, benchmark_id: UUID, finished_at: datetime, *, except_dispatch_id: UUID | None = None
+        self,
+        benchmark_id: UUID,
+        finished_at: datetime,
+        *,
+        except_dispatch_id: UUID | None = None,
+        failure_reason: CleanStopReason,
     ) -> list[str]:
         dispatches = (
             update(ExecutorDispatch)
@@ -142,9 +148,9 @@ class ExecutorDispatchRepository:
         if except_dispatch_id is not None:
             dispatches = dispatches.where(col(ExecutorDispatch.id) != except_dispatch_id)
         task_arns = self._session.exec(
-            dispatches.values(status=ExecutorDispatchStatus.FAILED, finished_at=finished_at).returning(
-                col(ExecutorDispatch.ecs_task_arn)
-            )
+            dispatches.values(
+                status=ExecutorDispatchStatus.FAILED, finished_at=finished_at, failure_reason=failure_reason
+            ).returning(col(ExecutorDispatch.ecs_task_arn))
         ).scalars()
         arns = [task_arn for task_arn in task_arns if task_arn is not None]
         self.delete_terminal_payloads()

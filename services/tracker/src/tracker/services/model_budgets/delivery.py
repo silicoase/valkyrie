@@ -448,7 +448,6 @@ def record_attempt_finish(
         or eligible.model_key is None
         or eligible.gateway_source is None
         or eligible.gateway_minter_id is None
-        or not eligible.workload_key.startswith("workload:v1:")
         or scope is None
         or scope.selected_model != eligible.model_key
         or scope.agent_model not in (None, eligible.model_key)

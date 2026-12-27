@@ -4,7 +4,7 @@ import time
 from collections.abc import Generator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from uuid import UUID, uuid4
 
 import httpx
@@ -255,12 +255,15 @@ class TestBenchmarkStatusStream:
         run_id = run.id
         monkeypatch.setattr(budget_client, "budget_configured", lambda: True)
         budget_calls = 0
+        refreshed = Event()
 
         def post_policy(url: str, *, json: dict[str, object], **_kwargs: object) -> httpx.Response:
             nonlocal budget_calls
             budget_calls += 1
             assert url.endswith("/v1/policies/resolve")
             assert json["run_ids"] == [str(run_id)]
+            if budget_calls == 2:
+                refreshed.set()
             return httpx.Response(
                 200,
                 request=httpx.Request("POST", url),
@@ -276,15 +279,12 @@ class TestBenchmarkStatusStream:
         monkeypatch.setattr(httpx, "post", post_policy)
 
         if connect:
-            reads = 0
             read_runs = results_module._read_runs
 
             def finish_before_poll(
                 bind: Engine | Connection | None, benchmark_ids: Sequence[UUID]
             ) -> results_module._RunSnapshot:
-                nonlocal reads
-                reads += 1
-                if reads == 2:
+                if refreshed.is_set():
                     with Session(bind=bind) as poll_session:
                         persisted_run = poll_session.get(Benchmark, run_id)
                         assert persisted_run is not None
@@ -302,19 +302,14 @@ class TestBenchmarkStatusStream:
         )
 
         assert response.status_code == 200
-        payload = json.loads(response.text.splitlines()[0].removeprefix("data: ")) if connect else response.json()
-        assert payload["details"]["admission_wait_reason"] == BudgetWaitReason.UNREACHABLE.label
-        assert payload["details"]["budget"] == (
-            {"used_tpm": 2_100_000, "admission_limit_tpm": 2_800_000, "holding_tasks": 1, "waiting_tasks": 2}
-            if enabled and connect
-            else None
-        )
-
         if connect:
             lines = [line for line in response.text.splitlines() if line]
-            terminal = json.loads(lines[1].removeprefix("data: "))
+            payload = json.loads(lines[-4].removeprefix("data: "))
+            terminal = json.loads(lines[-3].removeprefix("data: "))
             assert lines[-2:] == ["event: complete", "data: {}"]
+            assert budget_calls >= 2
         else:
+            payload = response.json()
             run.status = BenchmarkStatus.FINISHED
             database_session.commit()
             terminal_response = client.get(
@@ -322,12 +317,18 @@ class TestBenchmarkStatusStream:
             )
             assert terminal_response.status_code == 200
             terminal = terminal_response.json()
+            assert budget_calls == 0
 
+        assert payload["details"]["admission_wait_reason"] == BudgetWaitReason.UNREACHABLE.label
+        assert payload["details"]["budget"] == (
+            {"used_tpm": 2_100_000, "admission_limit_tpm": 2_800_000, "holding_tasks": 1, "waiting_tasks": 2}
+            if enabled and connect
+            else None
+        )
         assert payload["details"]["status"] == "IN_PROGRESS"
         assert terminal["details"]["status"] == "FINISHED"
         assert terminal["details"]["budget"] is None
         assert terminal["details"]["admission_wait_reason"] == BudgetWaitReason.UNREACHABLE.label
-        assert budget_calls == int(connect)
 
     @pytest.mark.description(
         (
@@ -523,7 +524,7 @@ class TestBenchmarkTaskListing:
         assert response.status_code == 200
         body = response.json()
         item = body["tasks"][0] if surface == "tasks" else body["details"] if surface == "snapshot" else body
-        assert item["admission_wait_reason"] == "model budget unreachable"
+        assert item["admission_wait_reason"] == "Model Budget admission unavailable"
 
     @pytest.mark.description(
         (

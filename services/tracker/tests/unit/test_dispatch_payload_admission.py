@@ -889,7 +889,7 @@ async def test_monitoring_rules_come_from_the_benchmark():
     )
     client = _MonitoringClient(MonitoringRequirementsResponse(**declared.model_dump()))
 
-    assert await main._monitoring_rules(client, ["task"], "ga") == declared
+    assert await main._monitoring_rules(client, ["task"], "ga", 502) == declared
     assert client.calls == [(["task"], "ga")]
 
 
@@ -898,7 +898,7 @@ async def test_monitoring_rules_come_from_the_benchmark():
 async def test_benchmark_without_monitoring_route_has_no_rules():
     client = _MonitoringClient(BenchmarkServiceError("missing", status_code=404))
 
-    assert await main._monitoring_rules(client, ["task"], None) is None
+    assert await main._monitoring_rules(client, ["task"], None, 502) is None
 
 
 @pytest.mark.asyncio
@@ -907,6 +907,6 @@ async def test_monitoring_rules_failure_blocks_the_run():
     client = _MonitoringClient(BenchmarkServiceError("failed", status_code=500))
 
     with pytest.raises(HTTPException) as error:
-        await main._monitoring_rules(client, ["task"], None)
+        await main._monitoring_rules(client, ["task"], None, 502)
 
     assert error.value.status_code == 502

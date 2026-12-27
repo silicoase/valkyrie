@@ -6,7 +6,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import UUID
 
-from benchmark_service import Sandbox, SandboxQuery
+from benchmark_service import Sandbox, SandboxAccountRejectedError, SandboxQuery
 import pytest
 from sqlmodel import Session, select
 
@@ -107,6 +107,39 @@ async def test_held_cleanup_timeout_retains_job(database_session: Session, monke
     await cleanup_pending(database_session.get_bind(), cleanup)
 
     assert cleaned == [runs[1].id, runs[0].id]
+    assert not database_session.exec(select(WalletStopCleanup)).all()
+
+
+@pytest.mark.description(
+    "Cleanup rejected by the sandbox account waits an hour and reaches Sentry only for a shared account."
+)
+@pytest.mark.parametrize("own_account", [True, False])
+async def test_held_cleanup_defers_rejected_account(
+    database_session: Session, monkeypatch: pytest.MonkeyPatch, own_account: bool
+) -> None:
+    [run] = _queued_cleanup_runs(database_session, 1)
+    run.arguments = run.arguments.model_copy(update={"uses_default_sandbox_provider": not own_account})
+    database_session.add(run)
+    database_session.commit()
+    monkeypatch.setattr("tracker.config.AUTH_REQUIRED", True)
+    monkeypatch.setattr("tracker.secret_access.may_use_shared_secrets", lambda _name: False)
+    capture = Mock()
+    monkeypatch.setattr(run_holds.sentry_sdk, "capture_exception", capture)
+    cleanup = AsyncMock(side_effect=SandboxAccountRejectedError("Token not found"))
+    wallet = (database_session.get_bind(), cleanup)
+
+    await cleanup_pending(*wallet)
+    await cleanup_pending(*wallet)
+
+    cleanup.assert_awaited_once()
+    assert capture.call_count == (0 if own_account else 1)
+    database_session.expire_all()
+    [job] = database_session.exec(select(WalletStopCleanup)).all()
+    job.attempted_at -= run_holds.REJECTED_ACCOUNT_RETRY_DELAY
+    database_session.add(job)
+    database_session.commit()
+    cleanup.side_effect = None
+    await cleanup_pending(*wallet)
     assert not database_session.exec(select(WalletStopCleanup)).all()
 
 

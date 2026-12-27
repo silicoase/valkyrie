@@ -11,6 +11,7 @@ from benchmark_service import (
     BenchmarkServiceApp,
     BenchmarkServiceClient,
     BenchmarkServiceError,
+    BenchmarkServiceInvalidResponseError,
     BenchmarkServiceUnauthenticatedError,
     ListDatasetsResponse,
 )
@@ -102,8 +103,10 @@ async def test_client_validates_discovery_response(
 ) -> None:
     client, http = benchmark_client
     http.request.return_value = httpx.Response(200, json=body)
-    with pytest.raises(ValidationError):
+    with pytest.raises(BenchmarkServiceInvalidResponseError) as failure:
         await client.list_datasets()
+    assert failure.value.status_code == 200
+    assert isinstance(failure.value.__cause__, ValidationError)
 
 
 def test_discovery_preserves_service_owned_datasets_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:

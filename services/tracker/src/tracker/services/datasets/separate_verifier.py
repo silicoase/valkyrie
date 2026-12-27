@@ -18,6 +18,7 @@ from benchmark_service import (
     ComposeSource,
     DockerfileSource,
     ImageSource,
+    RegistryAuth,
     Resources,
     Sandbox,
     SandboxBuildError,
@@ -123,8 +124,15 @@ def _layer_kind(environment: EnvironmentConfig | None, tests_dir: Path) -> Verif
     return None
 
 
+def verifier_layer(layers: Layers) -> tuple[VerifierKind, EnvironmentConfig | None]:
+    for environment, tests_dir in layers:
+        if (kind := _layer_kind(environment, tests_dir)) is not None:
+            return kind, environment
+    return VerifierKind.AGENT, None
+
+
 def verifier_kind(layers: Layers) -> VerifierKind:
-    return next((kind for layer in layers if (kind := _layer_kind(*layer)) is not None), VerifierKind.AGENT)
+    return verifier_layer(layers)[0]
 
 
 def verifier_environment(
@@ -136,21 +144,20 @@ def verifier_environment(
     layers: Layers | None = None,
 ) -> VerifierEnvironment:
     environment = config.verifier.environment
-    for layer_environment, layer_tests in layers or [(environment, tests_dir)]:
-        match _layer_kind(layer_environment, layer_tests):
-            case VerifierKind.IMAGE if layer_environment is not None and layer_environment.docker_image:
-                return VerifierEnvironment(ImageSource(image=layer_environment.docker_image), False)
-            case VerifierKind.COMPOSE:
-                own = config.model_copy(update={"environment": environment or EnvironmentConfig()})
-                return VerifierEnvironment(compose_source(task_id, own), False, compose_runtime(tests_dir, own))
-            case VerifierKind.DOCKERFILE:
-                build_timeout = (environment or config.environment).build_timeout_sec
-                return VerifierEnvironment(
-                    DockerfileSource(dockerfile=str((tests_dir / DOCKERFILE).absolute()), build_timeout=build_timeout),
-                    False,
-                )
-            case _:
-                continue
+    match verifier_layer(layers or [(environment, tests_dir)]):
+        case VerifierKind.IMAGE, EnvironmentConfig(docker_image=str(image)):
+            return VerifierEnvironment(ImageSource(image=image), False)
+        case VerifierKind.COMPOSE, _:
+            own = config.model_copy(update={"environment": environment or EnvironmentConfig()})
+            return VerifierEnvironment(compose_source(task_id, own), False, compose_runtime(tests_dir, own))
+        case VerifierKind.DOCKERFILE, _:
+            build_timeout = (environment or config.environment).build_timeout_sec
+            return VerifierEnvironment(
+                DockerfileSource(dockerfile=str((tests_dir / DOCKERFILE).absolute()), build_timeout=build_timeout),
+                False,
+            )
+        case _:
+            pass
     return VerifierEnvironment(agent_source, True, agent_compose)
 
 
@@ -395,9 +402,12 @@ async def grade_separately(
     *,
     artifact_sink: ArtifactSink | None = None,
     artifact_folder: str = "artifacts",
+    verifier_registry_auth: RegistryAuth | None = None,
 ) -> dict[str, Any]:
     environment = verifier_environment(task_id, tests_dir, config, agent_source, agent_compose, layers)
     source = environment.source
+    if verifier_registry_auth is not None and isinstance(source, ImageSource):
+        source = source.model_copy(update={"registry_auth": verifier_registry_auth})
     if on_message is not None:
         on_message(f"Starting a separate verifier for {task_id}")
     labels = {**labels, "valkyrie-role": "verifier"}
