@@ -3,6 +3,9 @@ install_cmd: bash setup.sh
 run_cmd: opencode-run "{problem_statement_path}" "{model}" "{variant}"
 final_output: /logs/opencode
 output_artifacts:
+  - path: atif/trajectory.json
+    source: /logs/opencode/atif/trajectory.json
+    required: false
   - path: opencode/events.jsonl
     source: /logs/opencode/events.jsonl
     required: false

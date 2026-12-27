@@ -1,5 +1,11 @@
 # Changelog
 
+## v2026.12.27.2
+
+### CLI
+
+- Require a registry- prefix on registry add --name and fix the empty list message.
+
 ## v2026.12.27
 
 ### CLI

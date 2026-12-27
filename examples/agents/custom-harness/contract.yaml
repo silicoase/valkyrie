@@ -6,6 +6,9 @@ run_cmd: >-
   --temperature "{temperature}" --base-url "{base_url}"
 final_output: /logs/custom-harness
 output_artifacts:
+  - path: atif/trajectory.json
+    source: /logs/custom-harness/atif/trajectory.json
+    required: false
   - path: custom-harness/trajectory.json
     source: /logs/custom-harness/trajectory.json
     required: false

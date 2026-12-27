@@ -38,21 +38,72 @@ command = "bash /app/.setup/apply.sh"
 
 ## Pull private container images
 
-- In **Settings → Container Registries**, choose **Add registry** and enter the host, username, and a read-only registry token. Or run the following command and enter the token at the hidden prompt:
+To keep large images out of your dataset upload and avoid sandbox provider build limits or timeouts, push a prebuilt image to a private registry such as GitHub Container Registry, Docker Hub, or Amazon ECR. Your runs pull the image directly from the registry.
 
-  ```bash
-  valkyrie registry add --registry ghcr.io --username REGISTRY_USERNAME
-  ```
+![Private registry workflow: publish an image, save pull credentials, push task files, and run the task in a sandbox that pulls the image.](/images/private-registry-workflow.png)
 
-  Replace `REGISTRY_USERNAME` with the username for the registry token.
+1. If the image isn't in your registry yet, build and push it from the directory with your Dockerfile. This example uses GitHub Container Registry.
 
-- To check the saved credentials before starting a run, select **Test connection** next to the registry or use the CLI. The check does not verify access to a specific image.
+   ```bash
+   IMAGE=ghcr.io/REGISTRY_NAMESPACE/task-image:v1
 
-  ```bash
-  valkyrie registry test registry-ghcr-io
-  ```
+   docker login ghcr.io
 
-- On sandbox providers that support private registries, keep the default secret name to use credentials automatically for images from that host. For a custom name, set `registry_secret` alongside `docker_image` in `task.toml`.
+   docker build --platform linux/amd64 --tag "$IMAGE" .
+
+   docker push "$IMAGE"
+   ```
+
+   Replace `REGISTRY_NAMESPACE` with the GitHub user or organization that owns the private package.
+
+2. To let Valkyrie pull the image without giving it write access, save a pull-only token. As an organization admin, open **Settings → Providers** and select **Add registry** under **Container Registries**.
+
+   ![Providers settings showing the Container Registries section, the Add registry button, and a verified ghcr.io connection.](/images/container-registries-list.png)
+
+   Choose a registry provider, enter the host if asked, and save your username and pull-only token.
+
+   ![Add container registry form with GitHub Container Registry selected, username and token fields, and the default secret name.](/images/container-registries-add.png)
+
+   To save credentials from the CLI instead, run the following command and enter the token at the hidden prompt.
+
+   ```bash
+   valkyrie registry add --registry ghcr.io --username REGISTRY_USERNAME
+   ```
+
+   Replace `REGISTRY_USERNAME` with the username for your pull-only token.
+
+3. To confirm your credentials work with the registry before starting a run, select **Test connection** next to the saved registry or run the command below.
+
+   ```bash
+   valkyrie registry test registry-ghcr-io
+   ```
+
+4. To use the image instead of building it in the sandbox, set `docker_image` in each task's `task.toml` to the full image name, including the registry host.
+
+   ```toml
+   [environment]
+   docker_image = "ghcr.io/REGISTRY_NAMESPACE/task-image:v1"
+   ```
+
+   If you kept the default secret name, Valkyrie matches it to the image host. For a custom name, set `registry_secret` alongside `docker_image` to the reference shown when you save the credentials.
+
+5. Once your tasks point to the image, push the task folders and start a run with a provider that can pull it. This example uses Modal (`modal`), but Daytona v2 (`daytona_v2`) and local Docker also work.
+
+   ```bash
+   valkyrie dataset push my-benchmark/my-dataset ./tasks --tag v1
+
+   valkyrie run start --agent AGENT_NAME --dataset my-benchmark/my-dataset@v1 \
+     --provider modal --follow
+   ```
+
+   Replace `AGENT_NAME` with your agent name, or use `oracle` when every task includes `solution/solve.sh`.
+
+   Use your own benchmark and dataset names in both commands, and replace `./tasks` with the folder containing your tasks.
+
+6. To see how your tasks did, [check their grades](/runs/results-and-outputs#download-results) after the run finishes. If a task fails before the agent starts, [check its error](/runs/monitor#find-failed-tasks) to see whether the sandbox could pull the image.
+
+- Use `[environment].docker_image` or `[verifier.environment].docker_image` to pull a private image. Valkyrie doesn't pass these credentials to Dockerfile `FROM` instructions.
+- To try the setup end to end, use the [private registry example](https://github.com/vals-ai/Valkyrie/tree/prod/examples/datasets/private-registry). Its verifier checks that the task ran in the image you built.
 
 ## Start a task from a sandbox snapshot
 

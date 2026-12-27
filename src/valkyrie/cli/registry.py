@@ -5,7 +5,10 @@ from urllib.parse import quote
 import click
 
 from valkyrie.cli.client import call
-from valkyrie.cli.display import Failure, confirm, done, emit, format_table, json_option, styled
+from valkyrie.cli.display import Failure, confirm, done, emit, empty, format_table, json_option, styled
+
+
+_REGISTRY_PREFIX = "registry-"
 
 
 @click.group(help="Manage container registry credentials for private task images.")
@@ -42,7 +45,11 @@ def add_registry(
         host == "localhost" or "." in host or ":" in host
     ):
         raise click.BadParameter("Use a bare registry host, such as ghcr.io.", param_hint="--registry")
-    default_name = "registry-" + re.sub(r"[^a-z0-9]+", "-", host).strip("-")
+    if name is not None and (not name.startswith(_REGISTRY_PREFIX) or name == _REGISTRY_PREFIX):
+        raise click.BadParameter(
+            f"Use a name starting with `{_REGISTRY_PREFIX}` followed by a suffix.", param_hint="--name"
+        )
+    default_name = _REGISTRY_PREFIX + re.sub(r"[^a-z0-9]+", "-", host).strip("-")
     stdin = click.get_text_stream("stdin")
     interactive = stdin.isatty()
     if interactive and output_format != "text" and not yes:
@@ -74,9 +81,12 @@ def add_registry(
 @json_option()
 def list_registries(output_format: str) -> None:
     entries = [
-        entry for entry in call(lambda client: client.secrets.list()).secrets if entry.name.startswith("registry-")
+        entry for entry in call(lambda client: client.secrets.list()).secrets if entry.name.startswith(_REGISTRY_PREFIX)
     ]
     if emit({"secrets": [entry.model_dump(mode="json") for entry in entries]}, output_format):
+        return
+    if not entries:
+        empty("No registries found.")
         return
     format_table(
         [{"Secret": entry.name, "Reference": entry.reference} for entry in entries],

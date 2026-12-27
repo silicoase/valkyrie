@@ -161,6 +161,10 @@ def run_rollout(
         {"role": "system", "content": SYSTEM_PROMPT},
         {"role": "user", "content": problem_statement},
     ]
+    steps: list[dict[str, Any]] = [
+        {"step_id": 1, "source": "system", "message": SYSTEM_PROMPT},
+        {"step_id": 2, "source": "user", "message": problem_statement},
+    ]
     prompt_tokens = 0
     completion_tokens = 0
     tool_calls_executed = 0
@@ -176,11 +180,20 @@ def run_rollout(
             completion_tokens += int(usage.get("completion_tokens", 0))
         message = response["choices"][0]["message"]
         messages.append(message)
+        content = message.get("content")
+        step: dict[str, Any] = {
+            "step_id": len(steps) + 1,
+            "source": "agent",
+            "message": content if isinstance(content, str) else json.dumps(content) if content is not None else "",
+        }
+        steps.append(step)
         calls = message.get("tool_calls") or []
         if not calls:
             stop_reason = "assistant_stop"
             break
         finished = False
+        tool_calls = []
+        results = []
         for call in calls:
             tool_calls_executed += 1
             fn = call["function"]
@@ -191,6 +204,7 @@ def run_rollout(
                     raise TypeError("Tool arguments must be a JSON object.")
             except (json.JSONDecodeError, TypeError, ValueError) as error:
                 output, is_finish = f"Invalid tool arguments: {error}", False
+                parsed_args = {}
             else:
                 output, is_finish = execute_tool(fn["name"], parsed_args)
             messages.append(
@@ -200,8 +214,12 @@ def run_rollout(
                     "content": output,
                 }
             )
+            tool_calls.append({"tool_call_id": call["id"], "function_name": fn["name"], "arguments": parsed_args})
+            results.append({"source_call_id": call["id"], "content": output})
             if is_finish:
                 finished = True
+        step["tool_calls"] = tool_calls
+        step["observation"] = {"results": results}
         if finished:
             stop_reason = "finish_tool"
             break
@@ -222,6 +240,15 @@ def run_rollout(
         encoding="utf-8",
     )
     (logs_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    trace = {
+        "schema_version": "ATIF-v1.7",
+        "session_id": task_id,
+        "agent": {"name": "custom-harness", "version": "1"},
+        "steps": steps,
+    }
+    trace_dir = logs_dir / "atif"
+    trace_dir.mkdir(exist_ok=True)
+    (trace_dir / "trajectory.json").write_text(json.dumps(trace, indent=2) + "\n", encoding="utf-8")
     return summary
 
 

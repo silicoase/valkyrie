@@ -5,10 +5,13 @@ problem="$1"
 model="$2"
 variant="${3:-}"
 
+here="$(dirname "${BASH_SOURCE[0]}")"
 opencode="/opt/opencode/opencode"
 jq="/opt/opencode/jq"
 logs="/logs/opencode"
 mkdir -p "$logs"
+trace="$logs/atif/trajectory.json"
+rm -f "$trace"
 
 export OPENCODE_DISABLE_AUTOUPDATE=1
 
@@ -45,7 +48,14 @@ rc=$?
 
 session_id="$("$jq" -n -R -r 'first(inputs | fromjson? | objects | .sessionID | strings | select(test("^[A-Za-z0-9_][A-Za-z0-9_-]*$")))' "$logs/events.jsonl")" || session_id=""
 if [ -n "$session_id" ]; then
-  "$opencode" export "$session_id" > "$logs/session.json" 2>> "$logs/stderr.log" < /dev/null || rm -f "$logs/session.json"
+  if "$opencode" export "$session_id" > "$logs/session.json" 2>> "$logs/stderr.log" < /dev/null; then
+    mkdir -p "$logs/atif" &&
+      "$jq" -e --arg session_id "$session_id" -f "$here/atif.jq" "$logs/session.json" \
+        > "$trace.tmp" 2>> "$logs/stderr.log" &&
+      mv "$trace.tmp" "$trace" || rm -f "$trace.tmp"
+  else
+    rm -f "$logs/session.json"
+  fi
 fi
 
 outcome="completed"

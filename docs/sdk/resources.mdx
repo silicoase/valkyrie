@@ -71,6 +71,21 @@ await client.artifacts.download(run_id, "./task-1", path="task-1")
 next. `download_url` returns a temporary link to one file, and `download` saves a file or
 folder into a new directory.
 
+### Download a task trace
+
+To inspect a trace offline, include the task ID in the artifact path:
+
+```python
+await client.artifacts.download(
+    run_id,
+    "./trace",
+    path=f"{task_id}/atif/trajectory.json",
+)
+```
+
+- For a step-scoped trace, use the artifact path returned by `client.artifacts.list`.
+- If the file is missing, [configure the agent to export ATIF](/agents/package-an-agent#export-a-task-trace). To browse the steps without downloading the file, [open **Trace** in the web app](/runs/results-and-outputs#view-a-task-trace).
+
 ## Page through the sandbox queue
 
 `client.scheduler.overview` returns what

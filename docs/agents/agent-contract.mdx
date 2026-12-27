@@ -163,6 +163,7 @@ written during grading, so don't treat the path as private.
 - A required artifact that is missing or can't be saved fails the task. An optional one is
   skipped and logged.
 - A task can declare at most 10 artifacts, of at most 250 MiB each and 250 MiB together.
+- To inspect an agent's steps after a run, [export ATIF](/agents/package-an-agent#export-a-task-trace) with `path: atif/trajectory.json`. The [**Trace** tab](/runs/results-and-outputs#view-a-task-trace) displays up to 25 MiB per trace, even though Valkyrie can save larger artifacts.
 - Entries are saved under `benchmarks/RUN_ID/TASK_ID/` at their `path`, where *`RUN_ID`* and
   *`TASK_ID`* are the run's and task's IDs.
 

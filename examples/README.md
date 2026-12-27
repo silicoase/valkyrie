@@ -17,8 +17,13 @@ Self-contained reference agents and datasets showing the main patterns for build
 | `datasets/opencode-llm-judge/` | Agentic eval + LLM judge | Two coding and ops tasks graded against structured JSON rubrics using `[verifier] models` |
 | `datasets/custom-harness-eval/` | Custom harness eval | Two multi-step debugging tasks designed to exercise a custom tool-use rollout loop |
 | `datasets/harbor-project/` | Harbor project | Full Harbor-format project (`harbor.yaml`, `metric.py`, `score_types.json`, Dockerfiles) runnable in Harbor and Valkyrie |
+| [`datasets/private-registry/`](datasets/private-registry/) | Private registry | Pull a custom image from your private registry and verify it in a task |
 
 ## Quickstart
+
+To see what an agent did on a task, run [OpenCode](agents/opencode/) or the [custom harness](agents/custom-harness/) with its matching dataset, then [open the task's Trace tab](https://docs.valkyrie.vals.ai/runs/results-and-outputs#view-a-task-trace).
+
+Both agents write ATIF. To add the same output to your own agent, follow [Export a task trace](https://docs.valkyrie.vals.ai/agents/package-an-agent#export-a-task-trace).
 
 ```bash
 valk agent push ./examples/agents/opencode

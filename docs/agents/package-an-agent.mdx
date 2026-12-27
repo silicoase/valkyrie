@@ -129,20 +129,60 @@ Use each one in `run_cmd` as `{temperature}`. See
 
 ## Keep more output files
 
-`final_output` is saved as one archive. To keep files you can read without extracting it,
-such as a trajectory or a summary, list them under `output_artifacts`:
+`final_output` is saved as one archive. To keep individual files, such as a summary, list them under `output_artifacts`:
 
 ```yaml contract.yaml
 output_artifacts:
   - path: artifacts/summary.json
     source: /logs/my-agent/summary.json
+```
+
+See [Output files](/agents/agent-contract#output-files) for what `required` does, globs, and size limits.
+
+## Export a task trace
+
+When a task fails, the score alone won't tell you where things went wrong. To see the agent's steps in the [Trace tab](/runs/results-and-outputs#view-a-task-trace), have your agent write an Agent Trajectory Interchange Format (ATIF) JSON file before it exits.
+
+Use one session ID per task run. Number the steps in order starting at 1, and set each step's `source` to `system`, `user`, or `agent`.
+
+```json
+{
+  "schema_version": "ATIF-v1.7",
+  "session_id": "example-rollout",
+  "agent": {
+    "name": "my-agent",
+    "version": "1.0.0"
+  },
+  "steps": [
+    {
+      "step_id": 1,
+      "source": "user",
+      "message": "Summarize the input."
+    },
+    {
+      "step_id": 2,
+      "source": "agent",
+      "message": "Here is the summary."
+    }
+  ]
+}
+```
+
+If a step calls a tool, include the call and its result on that step.
+
+In `contract.yaml`, use `atif/trajectory.json` as the artifact's `path`. Set `source` to the file your agent writes in the sandbox:
+
+```yaml contract.yaml
+output_artifacts:
   - path: atif/trajectory.json
     source: /logs/my-agent/trajectory.json
     required: false
 ```
 
-See [Output files](/agents/agent-contract#output-files) for what `required` does, globs, and
-size limits.
+- Keep `required: false` if a missing trace shouldn't fail the task.
+- Save the trace as its own artifact. The viewer doesn't open `final_output` archives or convert raw logs.
+
+Run a task and open [**Trace**](/runs/results-and-outputs#view-a-task-trace) to check your export. To inspect the JSON locally, [download it with the Python SDK](/sdk/resources#download-a-task-trace).
 
 ## Report why the agent failed
 
