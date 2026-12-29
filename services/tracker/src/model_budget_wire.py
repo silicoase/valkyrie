@@ -44,7 +44,7 @@ class PolicyOptions(BaseModel):
         None
     )
     pacing_share: PacingShare = 0.5
-    pacing_refill_seconds: PacingRefillSeconds = 300
+    pacing_refill_seconds: PacingRefillSeconds = 120
 
 
 class EffectiveModelPolicy(PolicyOptions):

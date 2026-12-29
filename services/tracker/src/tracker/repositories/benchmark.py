@@ -522,14 +522,14 @@ class BenchmarkRepository:
         return [RunFact(*row) for row in cast(Any, self._session.exec(query)).all()]
 
     def task_fact_changes(self, after: tuple[datetime, UUID] | None, before: datetime, limit: int) -> list[TaskFact]:
-        latest_failure = (
-            select(func.max(col(ErrorResult.created_at)))
-            .where(col(ErrorResult.org_id) == col(Task.org_id), col(ErrorResult.task) == col(Task.id))
-            .correlate(Task)
-            .scalar_subquery()
+        latest_failures = (
+            select(ErrorResult.org_id, ErrorResult.task, func.max(col(ErrorResult.created_at)).label("failed_at"))
+            .group_by(col(ErrorResult.org_id), col(ErrorResult.task))
+            .subquery()
         )
         updated_at = later_of(
-            later_of(later_of(col(Task.started_at), col(Task.phase_started_at)), col(Task.finished_at)), latest_failure
+            later_of(later_of(col(Task.started_at), col(Task.phase_started_at)), col(Task.finished_at)),
+            latest_failures.c.failed_at,
         )
         query = (
             cast(Any, select)(
@@ -540,6 +540,10 @@ class BenchmarkRepository:
                 col(Task.started_at),
                 col(Task.finished_at),
                 updated_at,
+            )
+            .outerjoin(
+                latest_failures,
+                (latest_failures.c.org_id == col(Task.org_id)) & (latest_failures.c.task == col(Task.id)),
             )
             .where(updated_at < before)
             .order_by(updated_at, col(Task.id))
@@ -837,6 +841,7 @@ class BenchmarkRepository:
             .select_from(ErrorResult)
             .join(Task, col(Task.id) == col(ErrorResult.task))
             .where(
+                col(ErrorResult.org_id) == col(Task.org_id),
                 col(ErrorResult.task) == task_row_id,
                 col(ErrorResult.retry_scheduled).is_(True),
                 or_(
@@ -847,28 +852,26 @@ class BenchmarkRepository:
         ).one()
 
     def last_run_failure_causes(self, benchmark: Benchmark, task_id: str) -> list[str]:
-        last_run = self._session.exec(
-            select(Benchmark.id)
-            .where(
-                col(Benchmark.org_id) == benchmark.org_id,
-                col(Benchmark.name) == benchmark.name,
-                col(Benchmark.agent_name) == benchmark.agent_name,
-                col(Benchmark.agent_model).is_not_distinct_from(benchmark.agent_model),
-                col(Benchmark.dataset).is_not_distinct_from(benchmark.dataset),
-                col(Benchmark.id) != benchmark.id,
-                col(Benchmark.started_at) < benchmark.started_at,
-            )
-            .order_by(desc(Benchmark.started_at))
-            .limit(1)
-        ).first()
-        if last_run is None:
-            return []
         rows = self._session.exec(
             select(ErrorResult.error_type, ErrorResult.cause_code)
             .join(Task, col(Task.id) == col(ErrorResult.task))
             .where(
-                col(Task.benchmark) == last_run,
+                col(Task.benchmark)
+                == select(Benchmark.id)
+                .where(
+                    col(Benchmark.org_id) == benchmark.org_id,
+                    col(Benchmark.name) == benchmark.name,
+                    col(Benchmark.agent_name) == benchmark.agent_name,
+                    col(Benchmark.agent_model).is_not_distinct_from(benchmark.agent_model),
+                    col(Benchmark.dataset).is_not_distinct_from(benchmark.dataset),
+                    col(Benchmark.id) != benchmark.id,
+                    col(Benchmark.started_at) < benchmark.started_at,
+                )
+                .order_by(desc(Benchmark.started_at))
+                .limit(1)
+                .scalar_subquery(),
                 col(Task.task_id) == task_id,
+                col(ErrorResult.org_id) == col(Task.org_id),
                 col(Task.status) == TaskStatus.ERROR,
                 col(ErrorResult.retry_scheduled).is_(False),
                 col(ErrorResult.created_at) >= col(Task.started_at),

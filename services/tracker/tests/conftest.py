@@ -92,6 +92,7 @@ def database_session(sqlite_schema: sqlite3.Connection) -> Generator[Session, No
         sqlite_schema.backup(connection)
         connection.create_function("pg_advisory_xact_lock", 1, policy_fence)
         connection.create_function("pg_advisory_xact_lock_shared", 1, policy_fence)
+        connection.create_function("txid_current", 0, lambda: 0)
         return connection
 
     test_engine = create_engine("sqlite://", creator=connect, poolclass=StaticPool)

@@ -74,7 +74,8 @@ class UsageAccount:
 
 HourUsage = dict[str, SandboxUsage | None]
 HourReader = Callable[[datetime, datetime], Awaitable[HourUsage]]
-UsageOpener = Callable[[Org, str], AbstractAsyncContextManager[HourReader]]
+DaytonaHourReader = tuple[HourReader, str]
+UsageOpener = Callable[[Org, str], AbstractAsyncContextManager[DaytonaHourReader]]
 
 
 async def _account_provider_config(org: Org, secret_name: str) -> SandboxProviderConfig:
@@ -212,7 +213,7 @@ async def check_daytona_usage_access(org: Org, secret_name: str) -> None:
 
 
 @asynccontextmanager
-async def open_daytona_usage(org: Org, secret_name: str) -> AsyncGenerator[HourReader]:
+async def open_daytona_usage(org: Org, secret_name: str) -> AsyncGenerator[DaytonaHourReader]:
     async with _usage_api(org, secret_name) as (usage_api, organization_id):
 
         async def read_hour(start: datetime, end: datetime) -> HourUsage:
@@ -225,7 +226,7 @@ async def open_daytona_usage(org: Org, secret_name: str) -> AsyncGenerator[HourR
                     return sum_usage({record.sandbox_id: _usage_of(record)} for record in records if record.sandbox_id)
                 offset += USAGE_PAGE_SIZE
 
-        yield read_hour
+        yield read_hour, organization_id
 
 
 def _usage_of(record: ModelsSandboxUsage) -> SandboxUsage | None:
@@ -373,7 +374,7 @@ class _CursorSweep:
         self.deadline = deadline
         self.open_usage = open_usage
         self.stack = stack
-        self.readers: dict[UsageAccount, HourReader] = {}
+        self.readers: dict[UsageAccount, DaytonaHourReader] = {}
         self.hours_read = 0
         self.written = 0
         self.unmatched_sandboxes = 0
@@ -381,8 +382,8 @@ class _CursorSweep:
 
     async def read(self, cursor: _Pass) -> bool:
         try:
-            listed = await self._listing(cursor.account, cursor.org, cursor.hour)
-            return await database_call(lambda: self._write_and_advance(cursor, listed))
+            listed, organization_id = await self._listing(cursor.account, cursor.org, cursor.hour)
+            return await database_call(lambda: self._write_and_advance(cursor, listed, organization_id))
         except Exception as error:
             if isinstance(self.bind, Connection) and self.bind.invalidated:
                 raise
@@ -412,10 +413,12 @@ class _CursorSweep:
             raise SandboxUsageUnpriced(unpriced[0])
         return _HourPlan(listed=listed, owners=owners, lifetime=lifetime)
 
-    def _write_and_advance(self, cursor: _Pass, listed: HourUsage) -> bool:
+    def _write_and_advance(self, cursor: _Pass, listed: HourUsage, organization_id: str) -> bool:
         account, hour = cursor.account, cursor.hour
         with Session(self.bind) as session:
             costs = CostRepository(session)
+            costs.record_daytona_sandbox_hours(organization_id, hour, listed)
+            session.commit()
             plan = self._plan(costs, listed)
             written = costs.add_sandbox_hour_costs(hour=hour, usages=plan.priced)
             if cursor.initial and plan.unmatched:
@@ -448,13 +451,14 @@ class _CursorSweep:
         )
         return True
 
-    async def _listing(self, account: UsageAccount, org: Org, hour: datetime) -> HourUsage:
+    async def _listing(self, account: UsageAccount, org: Org, hour: datetime) -> tuple[HourUsage, str]:
         async with asyncio.timeout(self.deadline - monotonic()):
             if account not in self.readers:
                 self.readers[account] = await self.stack.enter_async_context(self.open_usage(org, account.secret_name))
-            usage = await self.readers[account](hour, hour + USAGE_SLICE_WIDTH)
+            read_hour, organization_id = self.readers[account]
+            usage = await read_hour(hour, hour + USAGE_SLICE_WIDTH)
         self.hours_read += 1
-        return usage
+        return usage, organization_id
 
 
 async def sweep_sandbox_costs(

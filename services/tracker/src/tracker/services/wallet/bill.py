@@ -51,13 +51,20 @@ def _by_run(rows: Sequence[Row], run_id_of: Callable[[Row], UUID]) -> defaultdic
     return grouped
 
 
-def read_billing_rows(costs: CostRepository, finished_runs: Sequence[FinishedRun]) -> BillingRows:
-    run_ids = [finished.id for finished in finished_runs]
+def _billing_rows(
+    costs: CostRepository, finished_runs: Sequence[FinishedRun], cost_rows: Sequence[RunCost]
+) -> BillingRows:
     return BillingRows(
         finished_runs=finished_runs,
-        cost_rows=_by_run(costs.cost_rows(run_ids), lambda row: row.benchmark_id),
-        failures=_by_run(costs.infrastructure_failures(run_ids), lambda failure: failure.run_id),
+        cost_rows=_by_run(cost_rows, lambda row: row.benchmark_id),
+        failures=_by_run(
+            costs.infrastructure_failures([finished.id for finished in finished_runs]), lambda failure: failure.run_id
+        ),
     )
+
+
+def read_billing_rows(costs: CostRepository, finished_runs: Sequence[FinishedRun]) -> BillingRows:
+    return _billing_rows(costs, finished_runs, costs.cost_rows([finished.id for finished in finished_runs]))
 
 
 async def read_model_spend(rows: BillingRows) -> ModelSpend:
@@ -119,9 +126,9 @@ def bill_attempt(rows: BillingRows, org: Org, attempt_id: str) -> RunBill:
     return price_run(replace(inputs, model_spend=None, model_calls=ModelCalls.NOT_SPLIT_BY_ATTEMPT))
 
 
-def bill_cost_rows(costs: CostRepository, run_ids: Sequence[UUID]) -> dict[UUID, Decimal]:
-    runs = costs.runs_with_orgs(run_ids)
-    rows = read_billing_rows(costs, [finished for finished, _ in runs])
+def bill_cost_rows(costs: CostRepository, cost_rows: Sequence[RunCost]) -> dict[UUID, Decimal]:
+    runs = costs.runs_with_orgs(list(dict.fromkeys(row.benchmark_id for row in cost_rows)))
+    rows = _billing_rows(costs, [finished for finished, _ in runs], cost_rows)
     billed: dict[UUID, Decimal] = {}
     for finished, org in runs:
         billed |= billed_by_row(_run_inputs(rows, org, finished, rows.cost_rows[finished.id], None))

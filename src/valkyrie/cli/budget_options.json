@@ -37,7 +37,7 @@
     "type": "number"
   },
   "pacing_refill_seconds": {
-    "default": 300,
+    "default": 120,
     "description": "Set the number of seconds to refill the pacing bucket.",
     "exclusiveMinimum": 0,
     "maximum": 86400,

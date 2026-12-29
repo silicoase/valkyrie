@@ -323,39 +323,23 @@ def queue_states(
 ) -> QueueStatesResponse:
     benchmark, _, _ = _owner(session, request, body.ref, lock=False)
     _pool(body, benchmark)
-    tasks = {
-        task.id: task
-        for task in BenchmarkRepository(session).tasks_by_row_ids({attempt.task_row_id for attempt in body.attempts})
-    }
-    current: list[tuple[AttemptRef, Task | None]] = []
+    rows = SchedulerRepository(session).queue_states(
+        {attempt.task_row_id for attempt in body.attempts}, body.ref.dispatch_id
+    )
+    states: list[QueueStateResponse] = []
     for attempt in body.attempts:
-        task = tasks.get(attempt.task_row_id)
-        if task is None:
+        row = rows.get(attempt.task_row_id)
+        if row is None:
             raise HTTPException(status_code=404, detail="Task not found")
+        task, queued, requested_at = row
         _require_attempt_identity(task, attempt, benchmark)
         if task.started_at != attempt.started_at or not owns_task_attempt(body.ref.dispatch_id, task):
-            current.append((attempt, None))
+            states.append(QueueStateResponse(status=None, readiness_requested_at=None))
         else:
-            current.append((attempt, task))
-    attempts = {(task.id, task.started_at) for _, task in current if task is not None}
-    scheduler = SchedulerRepository(session)
-    readiness = scheduler.readiness_requests(attempts, body.ref.dispatch_id)
-    unqueued = scheduler.unqueued_pending_task_row_ids(attempts, body.ref.dispatch_id)
-    return complete_response(
-        session,
-        QueueStatesResponse(
-            states=[
-                QueueStateResponse(status=None, readiness_requested_at=None)
-                if task is None
-                else QueueStateResponse(
-                    status=task.status.value,
-                    readiness_requested_at=readiness.get((task.id, task.started_at)),
-                    queued=task.id not in unqueued,
-                )
-                for _, task in current
-            ]
-        ),
-    )
+            states.append(
+                QueueStateResponse(status=task.status.value, readiness_requested_at=requested_at, queued=queued)
+            )
+    return complete_response(session, QueueStatesResponse(states=states))
 
 
 @router.post(

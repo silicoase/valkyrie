@@ -54,8 +54,8 @@ from tracker.sandbox_cost import (
     USAGE_CALL_INTERVAL_STEP_SECONDS,
     USAGE_PAGE_SIZE,
     USAGE_SETTLE_LAG,
+    DaytonaHourReader,
     DaytonaUsageAccessError,
-    HourReader,
     HourUsage,
     SandboxUsage,
     UsageOpener,
@@ -145,11 +145,11 @@ FakeHourReader = Callable[[Org, str, datetime, datetime], Awaitable[HourUsage]]
 
 def _opener(read: FakeHourReader) -> UsageOpener:
     @asynccontextmanager
-    async def open_usage(org: Org, secret: str) -> AsyncGenerator[HourReader]:
+    async def open_usage(org: Org, secret: str) -> AsyncGenerator[DaytonaHourReader]:
         async def read_hour(start: datetime, end: datetime) -> HourUsage:
             return await read(org, secret, start, end)
 
-        yield read_hour
+        yield read_hour, f"daytona-{org.id}"
 
     return open_usage
 
@@ -159,7 +159,7 @@ def _hours(start: datetime, count: int) -> list[datetime]:
 
 
 async def read_daytona_usage(org: Org, start: datetime, end: datetime) -> dict[str, SandboxUsage]:
-    async with sandbox_cost.open_daytona_usage(org, SECRET_NAME) as read_hour:
+    async with sandbox_cost.open_daytona_usage(org, SECRET_NAME) as (read_hour, _):
         hours = [
             await read_hour(hour, min(hour + timedelta(hours=1), end))
             for hour in _hours(start, math.ceil((end - start) / timedelta(hours=1)))

@@ -494,12 +494,12 @@ def test_run_projects_pages_by_project_change(machine_client: TestClient, databa
 
 
 @pytest.mark.description(
-    "Each changed run's counted costs page by newest cost update and skip fresh rows.\n"
+    "The settlement window selects eligible runs, which page with all their current counted costs.\n"
     "\n"
     "Test cases:\n"
-    "- Counted sandbox, search, and reported rows appear under their run with `placed_at` fallback.\n"
+    "- Counted sandbox and search rows appear under their run with `placed_at` fallback.\n"
     "- Uncounted cost types stay out of the feed.\n"
-    "- Runs updated in the last five minutes wait for the next poll.\n"
+    "- A run with only fresh costs waits, but an eligible run includes its fresh counted costs.\n"
     "- Pagination resumes cleanly after `next` and an empty page echoes the cursor."
 )
 def test_run_costs_pages_by_run_update(machine_client: TestClient, database_session: Session) -> None:
@@ -919,13 +919,13 @@ def test_task_facts_resend_failed_and_stopped_tasks(control_postgres_session: Se
 
 
 @pytest.mark.description(
-    "An exported run comes back in the run and cost feeds after a retry or a later infrastructure failure.\n"
+    "Both feeds resend an updated run.\n"
     "\n"
     "Test cases:\n"
     "- A retried run comes back in the run facts as `IN_PROGRESS` with no finish time.\n"
-    "- An infrastructure failure that waives a cost brings the run's costs back."
+    "- After retry and infrastructure failure, the cost feed returns the run with a newer timestamp."
 )
-def test_feeds_resend_retried_and_waived_runs(control_postgres_session: Session) -> None:
+def test_feeds_resend_retried_and_failed_runs(control_postgres_session: Session) -> None:
     session = control_postgres_session
     run_id = _run(session, [(SANDBOX_COST_TYPE, 4.0, STAMP)])
     run = session.get_one(Benchmark, run_id)
@@ -943,13 +943,13 @@ def test_feeds_resend_retried_and_waived_runs(control_postgres_session: Session)
     runs.save(make_error_result(task, "died", STAMP, category=FailureCategory.INFRASTRUCTURE))
     session.commit()
 
-    waived = costs.cost_changes((exported_cost.updated_at, exported_cost.run_id), later, 1000)
+    resent = costs.cost_changes((exported_cost.updated_at, exported_cost.cost.benchmark_id), later, 1000)
 
     assert [(fact.run_id, fact.status, fact.finished_at) for fact in retried] == [
         (run_id, BenchmarkStatus.IN_PROGRESS, None)
     ]
-    assert [change.run_id for change in waived] == [run_id]
-    assert waived[0].updated_at > exported_cost.updated_at
+    assert [change.cost.benchmark_id for change in resent] == [run_id]
+    assert resent[0].updated_at > exported_cost.updated_at
 
 
 @pytest.mark.usefixtures("sandbox_markup")

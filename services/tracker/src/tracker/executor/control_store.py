@@ -83,14 +83,12 @@ def verify_invocation(
 ) -> None:
     if invocation.dispatch_id != ref.dispatch_id:
         raise HTTPException(status_code=403)
-    repository = ExecutorDispatchRepository(session)
-    dispatch = repository.get_current(ref.dispatch_id)
-    if dispatch is None:
+    identity = ExecutorDispatchRepository(session).invocation_identity(ref.dispatch_id, with_pool=pool_id is not None)
+    if identity is None:
         raise ExecutionAuthorityRevoked("Dispatch invocation authority was revoked")
-    require_invocation_key(dispatch.invocation_key_digest, invocation.invocation_key)
-    if dispatch.benchmark_id != ref.benchmark_id or (
-        pool_id is not None and repository.invocation_key_digest(ref.dispatch_id, ref.benchmark_id, pool_id) is None
-    ):
+    digest, benchmark_id, queue_pool_id = identity
+    require_invocation_key(digest, invocation.invocation_key)
+    if benchmark_id != ref.benchmark_id or (pool_id is not None and queue_pool_id != pool_id):
         raise HTTPException(status_code=403)
 
 

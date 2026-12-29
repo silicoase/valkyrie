@@ -1,5 +1,14 @@
 # Changelog
 
+## v2026.12.28
+
+### Tracker
+
+- Keep interrupted calls and their tokens in built-in Claude Code trajectories.
+- Reduce scheduling delays for long sandbox queues.
+- Shorten default Budget pacing waits where model capacity remains available.
+- Retry queue preparation when the Tracker is slow to respond instead of failing the task.
+
 ## v2026.12.27.2
 
 ### CLI

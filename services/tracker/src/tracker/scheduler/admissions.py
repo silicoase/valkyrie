@@ -87,7 +87,7 @@ def grant_prepared_tasks(
     repository = SchedulerRepository(session)
     enforce = budget_configured()
     uncapped_runs = uncapped_budget_runs(repository, pool_id, states)
-    statement = repository.admission_candidate_statement(pool_id, uncapped_runs)
+    statements = repository.admission_statements(pool_id, uncapped_runs)
     waited = False
 
     def state_for_key(key: str) -> BudgetState:
@@ -108,7 +108,7 @@ def grant_prepared_tasks(
             if blocked_quotas and any(quota in blocked_quotas for _, _, quota, _ in dispatch_policies):
                 return True
             wait = waits.get(dispatch_id)
-            if dispatch_id in pending:
+            if wait is not None and wait.reservation is not None:
                 if dispatch_id in ready:
                     return False
                 blocked_quotas.update(quota for _, _, quota, _ in dispatch_policies)
@@ -122,13 +122,38 @@ def grant_prepared_tasks(
                 blocked_quotas.update(quota for _, _, quota, _ in wait.policies)
             return True
 
-        waiting = [
-            (dispatch_id, wait.task_id, wait.started_at)
-            for dispatch_id, wait in waits.items()
-            if dispatch_id not in ready
-        ]
+        def holds_slot(dispatch_id: UUID, now: datetime) -> bool:
+            if dispatch_id not in ready:
+                return True
+            reservation = waits[dispatch_id].reservation
+            assert reservation is not None
+            reply = reservation.future.result()
+            return (
+                not isinstance(reply, BudgetWaitReason)
+                and reply.admitted
+                and reply.valid_for is not None
+                and reservation.prepared.requested_at + reply.valid_for >= now
+            )
+
         return repository.packed_admission_candidates(
-            pool_id, capacities, capacity_read_at, size, statement, skip=skip, waiting=waiting
+            pool_id,
+            capacities,
+            capacity_read_at,
+            size,
+            statements,
+            skip=skip,
+            single_quota=single_quota,
+            waiting=[
+                (dispatch_id, wait.task_id, wait.started_at)
+                for dispatch_id, wait in waits.items()
+                if dispatch_id not in ready
+            ],
+            holds_slot=holds_slot,
+            in_flight=[
+                (dispatch_id, wait.task_id, wait.started_at)
+                for dispatch_id, wait in waits.items()
+                if wait.reservation is not None
+            ],
         )
 
     def attempt_key(candidate: SandboxAdmissionCandidate) -> tuple[UUID, datetime, UUID]:
@@ -175,35 +200,37 @@ def grant_prepared_tasks(
         dispatch_id: frozenset((key, state_for_key(key), *enabled.get(key, (key, None))) for key in keys)
         for dispatch_id, keys in keys_by_dispatch.items()
     }
+    single_quota = not off_dispatches and len({quota for policy in policies.values() for _, _, quota, _ in policy}) == 1
 
     for dispatch_id, cached in tuple(waits.items()):
         if cached.policies != policies.get(dispatch_id):
             del waits[dispatch_id]
-    pending = {key: item.reservation.future for key, item in waits.items() if item.reservation is not None}
     saturated = False
 
     def defer(task: Task, dispatch_id: UUID, reason: str) -> None:
         nonlocal waited
         mark_budget_wait(task, reason)
-        pending.pop(dispatch_id, None)
         wait = BudgetHeadWait(task.id, task.started_at, policies[dispatch_id], reason)
         session.commit()
         waits[dispatch_id] = wait
         waited = True
 
     while processed < limit and can_start(processed, waited):
-        ready = {key for key, future in pending.items() if future.done()}
-        remaining = limit - processed
+        ready = {
+            dispatch_id
+            for dispatch_id, wait in waits.items()
+            if wait.reservation is not None and wait.reservation.future.done()
+        }
         prefix: list[SandboxAdmissionCandidate] = []
         head = None
-        for candidate in packed(remaining):
+        for candidate in packed(1 if enforce and not off_dispatches else limit - processed):
             if enforce and candidate.executor_dispatch_id not in off_dispatches:
                 head = candidate
                 break
             prefix.append(candidate)
 
         if prefix:
-            available = min(remaining, claim_limit())
+            available = min(len(prefix), claim_limit())
             if available <= 0:
                 break
             runs = repository.lock_admission_runs([candidate.task_row_id for candidate in prefix], refresh=enforce)
@@ -250,20 +277,22 @@ def grant_prepared_tasks(
             repository.record_build_reservations(pool_id, granted)
             processed += len(eligible)
             granted_count += len(granted)
-            if head is None and not pending:
+            if head is None and not any(wait.reservation is not None for wait in waits.values()):
                 break
             session.commit()
             continue
 
         if head is None:
-            for dispatch_id in ready:
-                del pending[dispatch_id]
-                del waits[dispatch_id]
-            if not pending:
+            unfinished = [
+                wait.reservation.future
+                for dispatch_id, wait in waits.items()
+                if wait.reservation is not None and dispatch_id not in ready
+            ]
+            if not unfinished:
                 break
             session.rollback()
             waited = True
-            done, _ = wait_for_reservations(pending.values(), timeout=1.0, return_when=FIRST_COMPLETED)
+            done, _ = wait_for_reservations(unfinished, timeout=1.0, return_when=FIRST_COMPLETED)
             if not done:
                 break
             continue
@@ -288,12 +317,11 @@ def grant_prepared_tasks(
             permission = reserve_permission(task, model_attempt, dispatch_id)
             if isinstance(permission, PendingBudgetReservation):
                 waited = True
-                pending[dispatch_id] = permission.future
                 waits[dispatch_id] = BudgetHeadWait(
                     task_id, started_at, policies[dispatch_id], BudgetWaitReason.PENDING, reservation=permission
                 )
                 continue
-            if pending.pop(dispatch_id, None) is not None:
+            if ready_wait is not None and ready_wait.reservation is not None:
                 saturated = False
             if permission is None:
                 if task.status is TaskStatus.ERROR:

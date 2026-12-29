@@ -18749,7 +18749,7 @@
           "pacing_refill_seconds": {
             "type": "integer",
             "title": "Pacing Refill Seconds",
-            "default": 300
+            "default": 120
           }
         },
         "type": "object",

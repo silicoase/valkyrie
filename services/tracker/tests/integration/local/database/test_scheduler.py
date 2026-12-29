@@ -2854,11 +2854,12 @@ def _reserved_budget_grants(
     run: Benchmark,
     provider_pool: str,
     *models: str,
-) -> Callable[[], int]:
+    capacity: SandboxCapacity = _CAPACITY,
+) -> tuple[coordinator.PoolCoordinator, Callable[[], int]]:
     pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
     owner = coordinator.PoolCoordinator(engine, coordinator.PoolReference(pool_id, run, org), rate_per_minute=0)
     context = coordinator._PoolContext(cast(SandboxProvider, MockProvider(provider_pool, [])), pool_id, engine)
-    snapshot = coordinator.CapacitySnapshot({("region-a", "sysbox"): _CAPACITY}, datetime.now(UTC), 0)
+    snapshot = coordinator.CapacitySnapshot({("region-a", "sysbox"): capacity}, datetime.now(UTC), 0)
     states = dict.fromkeys(models, budget_policy.BudgetState.ON)
     with Session(engine) as session:
         ModelBudgetRepository(session).remember(set(models), True)
@@ -2869,7 +2870,315 @@ def _reserved_budget_grants(
         with engine.connect() as connection:
             return owner._commit_grants(connection, context, snapshot, states, 100, lambda *_: True)
 
-    return grant
+    return owner, grant
+
+
+@pytest.mark.description(
+    "A reservation in flight holds the last sandbox slot until Budget answers.\n"
+    "\n"
+    "Test cases:\n"
+    "- A lower priority dispatch cannot take the slot.\n"
+    "- A higher priority dispatch queued during the request cannot take it.\n"
+    "- A refusal gives the slot to the next dispatch."
+)
+@pytest.mark.usefixtures("budget_service")
+@pytest.mark.parametrize(("other_priority", "admitted"), [(4, True), (1, True), (4, False)])
+def test_budget_reservation_holds_last_slot(
+    postgres_session: Session,
+    postgres_engine: Engine,
+    budget_cycle: BudgetCycle,
+    other_priority: int,
+    admitted: bool,
+) -> None:
+    provider_pool = f"daytona:{uuid4()}"
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
+    org, run, (managed,) = _run(postgres_session, pool_id, [("managed", TaskStatus.PENDING, _ATTEMPT)])
+    _prepare(postgres_session, pool_id, managed, dispatch_id=bind_budget_dispatch(postgres_session, run).id)
+
+    def queue_other() -> Task:
+        _, _, (other,) = _run(
+            postgres_session, pool_id, [("other", TaskStatus.PENDING, _ATTEMPT)], priority=other_priority
+        )
+        _prepare(postgres_session, pool_id, other)
+        return other
+
+    other = queue_other() if other_priority > 3 else None
+
+    answer = threading.Event()
+
+    def decide(_candidate: Mapping[str, object]) -> Mapping[str, object]:
+        assert answer.wait(10)
+        return {"admitted": True, "valid_for": "PT30S"} if admitted else {"admitted": False, "reason": "merged_fit"}
+
+    budget_cycle(decide)
+    one_slot = _CAPACITY.model_copy(update={"cpu": ResourceCapacity(total=2 * _DEMAND.vcpu, used=0)})
+    _, grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model", capacity=one_slot)
+
+    assert grant() == 0
+    if other is None:
+        other = queue_other()
+        assert grant() == 0
+    answer.set()
+
+    assert grant() == 1
+    postgres_session.refresh(managed)
+    postgres_session.refresh(other)
+    assert managed.status == (TaskStatus.BUILDING if admitted else TaskStatus.PENDING)
+    assert other.status == (TaskStatus.PENDING if admitted else TaskStatus.BUILDING)
+
+
+def _pending_budget_reply(
+    owner: coordinator.PoolCoordinator,
+    dispatch_id: UUID,
+) -> budget_admission.PendingBudgetReservation:
+    reservation = owner._budget_admission.waits[dispatch_id].reservation
+    assert reservation is not None
+
+    return reservation
+
+
+@pytest.mark.description("Delayed approval survives an unprepared queue head but cannot hold a slot past lease expiry.")
+@pytest.mark.usefixtures("budget_service")
+@pytest.mark.parametrize("expire_lease", [False, True], ids=["late-unprepared", "stale-local-dispatch"])
+def test_delayed_budget_approval_rechecks_late_queue_head(
+    postgres_session: Session,
+    postgres_engine: Engine,
+    budget_cycle: BudgetCycle,
+    expire_lease: bool,
+) -> None:
+    provider_pool = f"daytona:{uuid4()}"
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
+    org, run, (managed,) = _run(postgres_session, pool_id, [("managed", TaskStatus.PENDING, _ATTEMPT)])
+    dispatch = bind_budget_dispatch(postgres_session, run)
+    _prepare(postgres_session, pool_id, managed, dispatch_id=dispatch.id)
+    requested, answer = threading.Event(), threading.Event()
+    requests: list[object] = []
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        requests.append(candidate["task_id"])
+        requested.set()
+        assert answer.wait(10)
+
+        return {"admitted": True, "valid_for": "PT30S"}
+
+    budget_cycle(decide)
+    owner, grant = _reserved_budget_grants(
+        postgres_engine,
+        org,
+        run,
+        provider_pool,
+        "test-model",
+        capacity=_CAPACITY.model_copy(update={"cpu": ResourceCapacity(total=2 * _DEMAND.vcpu, used=0)}),
+    )
+
+    try:
+        assert grant() == 0
+        assert requested.wait(5)
+        reply = _pending_budget_reply(owner, dispatch.id)
+        _, _, (higher,) = _run(postgres_session, pool_id, [("higher", TaskStatus.PENDING, _ATTEMPT)], priority=1)
+        if expire_lease:
+            _prepare(postgres_session, pool_id, higher)
+            dispatch.lease_expires_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1)
+            postgres_session.commit()
+
+            assert grant() == 1
+            assert _task(postgres_engine, managed).status == TaskStatus.PENDING
+            assert _task(postgres_engine, higher).status == TaskStatus.BUILDING
+
+        answer.set()
+        reply.future.result(timeout=5)
+        if not expire_lease:
+            assert grant() == 0
+            assert _task(postgres_engine, managed).status == TaskStatus.PENDING
+            assert _task(postgres_engine, higher).status == TaskStatus.PENDING
+
+            _prepare(postgres_session, pool_id, higher)
+            assert grant() == 1
+            postgres_session.refresh(managed)
+            assert managed.status == TaskStatus.BUILDING
+            assert managed.model_budget_dispatch_id == dispatch.id
+            assert _task(postgres_engine, higher).status == TaskStatus.PENDING
+        assert requests == [managed.task_id]
+    finally:
+        answer.set()
+
+
+@pytest.mark.description("A same-quota wait hides a live approval but cannot hold capacity for an unusable reply.")
+@pytest.mark.usefixtures("budget_service")
+@pytest.mark.parametrize("managed_reply", ["approved", "refused", "expired"])
+def test_delayed_budget_approval_survives_same_quota_wait(
+    postgres_session: Session,
+    postgres_engine: Engine,
+    budget_cycle: BudgetCycle,
+    monkeypatch: pytest.MonkeyPatch,
+    managed_reply: str,
+) -> None:
+    provider_pool = f"daytona:{uuid4()}"
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
+    org, run, (managed,) = _run(postgres_session, pool_id, [("managed", TaskStatus.PENDING, _ATTEMPT)])
+    dispatch_id = _prepare(
+        postgres_session,
+        pool_id,
+        managed,
+        dispatch_id=bind_budget_dispatch(postgres_session, run).id,
+    )
+    approval_requested, approve = threading.Event(), threading.Event()
+    refusal_requested, refuse = threading.Event(), threading.Event()
+    requests: list[object] = []
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        task_id = candidate["task_id"]
+        requests.append(task_id)
+        if task_id == managed.task_id:
+            approval_requested.set()
+            assert approve.wait(10)
+            if managed_reply == "refused":
+                return {"admitted": False, "reason": "merged_fit"}
+
+            return {"admitted": True, "valid_for": "PT30S"}
+        refusal_requested.set()
+        assert refuse.wait(10)
+
+        return {"admitted": False, "reason": "merged_fit"}
+
+    budget_cycle(decide)
+    monkeypatch.setattr(budget_admission, "monotonic", lambda: 0.0)
+    if managed_reply == "expired":
+        database_now = SchedulerRepository.database_now
+        monkeypatch.setattr(
+            SchedulerRepository,
+            "database_now",
+            lambda repository: database_now(repository) - timedelta(seconds=31),
+        )
+    owner, grant = _reserved_budget_grants(
+        postgres_engine,
+        org,
+        run,
+        provider_pool,
+        "test-model",
+        capacity=_CAPACITY.model_copy(update={"cpu": ResourceCapacity(total=3 * _DEMAND.vcpu, used=0)}),
+    )
+
+    try:
+        assert grant() == 0
+        assert approval_requested.wait(5)
+        approval = _pending_budget_reply(owner, dispatch_id)
+        _, blocker_run, (blocker,) = _run(
+            postgres_session,
+            pool_id,
+            [("same-quota", TaskStatus.PENDING, _ATTEMPT)],
+            priority=1,
+        )
+        blocker_dispatch = bind_budget_dispatch(postgres_session, blocker_run)
+        _prepare(postgres_session, pool_id, blocker, dispatch_id=blocker_dispatch.id)
+        _, _, (unmanaged,) = _run(postgres_session, pool_id, [("budget-off", TaskStatus.PENDING, _ATTEMPT)], priority=4)
+        _prepare(postgres_session, pool_id, unmanaged)
+        assert grant() == 0
+        assert refusal_requested.wait(5)
+        refusal = _pending_budget_reply(owner, blocker_dispatch.id)
+
+        approve.set()
+        approval.future.result(timeout=5)
+        if managed_reply != "approved":
+            assert grant() == 1
+            assert not refusal.future.done()
+            assert _task(postgres_engine, blocker).status == TaskStatus.PENDING
+            assert _task(postgres_engine, managed).status == TaskStatus.PENDING
+            assert _task(postgres_engine, unmanaged).status == TaskStatus.BUILDING
+            assert requests == [managed.task_id, blocker.task_id]
+            return
+
+        assert grant() == 0
+        assert _task(postgres_engine, managed).status == TaskStatus.PENDING
+        assert _task(postgres_engine, unmanaged).status == TaskStatus.PENDING
+
+        refuse.set()
+        refusal.future.result(timeout=5)
+        assert grant() == 1
+        assert _task(postgres_engine, blocker).admission_wait_reason == BudgetWaitReason.QUOTA
+        assert _task(postgres_engine, unmanaged).status == TaskStatus.BUILDING
+        assert _task(postgres_engine, managed).status == TaskStatus.PENDING
+
+        _stop_run(postgres_engine, blocker_run)
+        assert grant() == 1
+        postgres_session.refresh(managed)
+        assert managed.status == TaskStatus.BUILDING
+        assert managed.model_budget_dispatch_id == dispatch_id
+        assert requests == [managed.task_id, blocker.task_id]
+    finally:
+        approve.set()
+        refuse.set()
+
+
+@pytest.mark.description("A smaller task builds when capacity shrinks and its sibling's Budget reply is unusable.")
+@pytest.mark.usefixtures("budget_service")
+@pytest.mark.parametrize("large_reply", ["refused", "expired"])
+def test_budget_reply_allows_smaller_sibling_after_capacity_shrinks(
+    postgres_session: Session,
+    postgres_engine: Engine,
+    budget_cycle: BudgetCycle,
+    monkeypatch: pytest.MonkeyPatch,
+    large_reply: str,
+) -> None:
+    provider_pool = f"daytona:{uuid4()}"
+    pool_id = reserved_queue_pool_id(queue_pool_id(provider_pool))
+    org, run, (large, small) = _run(
+        postgres_session,
+        pool_id,
+        [("large", TaskStatus.PENDING, _ATTEMPT), ("small", TaskStatus.PENDING, _ATTEMPT + timedelta(seconds=1))],
+        concurrency=2,
+    )
+    dispatch_id = bind_budget_dispatch(postgres_session, run).id
+    _prepare(postgres_session, pool_id, large, _DEMAND.model_copy(update={"vcpu": 2}), dispatch_id=dispatch_id)
+    _prepare(postgres_session, pool_id, small, dispatch_id=dispatch_id)
+    answer = threading.Event()
+    requests: list[object] = []
+
+    def decide(candidate: Mapping[str, object]) -> Mapping[str, object]:
+        task_id = candidate["task_id"]
+        requests.append(task_id)
+        if task_id == "large":
+            assert answer.wait(10)
+            if large_reply == "refused":
+                return {"admitted": False, "reason": "merged_fit"}
+
+        return {"admitted": True, "valid_for": "PT30S"}
+
+    budget_cycle(decide)
+    owner, grant = _reserved_budget_grants(
+        postgres_engine,
+        org,
+        run,
+        provider_pool,
+        "test-model",
+        capacity=_CAPACITY.model_copy(update={"cpu": ResourceCapacity(total=3, used=0)}),
+    )
+
+    try:
+        with monkeypatch.context() as patch:
+            if large_reply == "expired":
+                database_now = SchedulerRepository.database_now
+                patch.setattr(
+                    SchedulerRepository,
+                    "database_now",
+                    lambda repository: database_now(repository) - timedelta(seconds=31),
+                )
+
+            assert grant() == 0
+        reply = _pending_budget_reply(owner, dispatch_id)
+
+        _, _, (load,) = _run(postgres_session, pool_id, [("load", TaskStatus.BUILDING, _ATTEMPT)])
+        _reserve(postgres_session, pool_id, load)
+
+        answer.set()
+        reply.future.result(timeout=5)
+
+        assert grant() == 1
+        assert _task(postgres_engine, large).status == TaskStatus.PENDING
+        assert _task(postgres_engine, small).status == TaskStatus.BUILDING
+        assert requests == ["large", "small"]
+    finally:
+        answer.set()
 
 
 @pytest.mark.description("The legacy run advances while the blocked dispatch retries its first task before its next.")
@@ -2908,7 +3217,7 @@ def test_reserved_pool_retries_head_then_resumes(
         return {"admitted": False, "reason": "merged_fit"}
 
     budget_cycle(decide)
-    grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model")
+    _, grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model")
     now = 0.0
     monkeypatch.setattr(budget_admission, "monotonic", lambda: now)
 
@@ -2981,7 +3290,7 @@ def test_reserved_pool_rechecks_maintenance_after_budget_reserve(
         return {"admitted": False, "reason": "merged_fit"}
 
     budget_cycle(decide)
-    grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model")
+    _, grant = _reserved_budget_grants(postgres_engine, org, run, provider_pool, "test-model")
     assert grant() == 0
     assert requests == [first.task_id]
 

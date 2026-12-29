@@ -18,7 +18,7 @@ class BudgetPolicySettings(ResponseModel):
     estimator: str = "trained"
     running_estimator: str | None = None
     pacing_share: float = 0.5
-    pacing_refill_seconds: int = 300
+    pacing_refill_seconds: int = 120
 
 
 class BudgetPolicyUpdate(BaseModel):

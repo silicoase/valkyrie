@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from collections import Counter
 from itertools import groupby
-from typing import Annotated
+from typing import Annotated, TypeVar
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -396,8 +396,9 @@ def billing_markups() -> BillingMarkups:
 
 @router.get(
     "/run-costs",
-    description="List each changed run's current counted costs in `updated_at` and `run_id` order after `after`. "
-    "A run's `updated_at` is its newest cost row or run update. `billed_usd` is the customer charge.",
+    description="For runs with a settled counted cost, list all counted costs after `after`. "
+    "Order by latest settled run or counted cost update (`updated_at`), then `run_id`. "
+    "`billed_usd` is the customer charge.",
     responses={400: {"model": ErrorMessage, "description": "The `after` cursor is not one this route returned."}},
 )
 def run_costs(
@@ -406,7 +407,9 @@ def run_costs(
     limit: Annotated[int, Query(ge=1, le=2000)] = 500,
 ) -> RunCostsPage:
     changes = repository.cost_changes(_feed_cursor(after), datetime.now(UTC) - RUN_FEED_SETTLE_TIME, limit)
-    billed = bill_cost_rows(repository, list(dict.fromkeys(row.run_id for row in changes)))
+    if not changes:
+        return RunCostsPage(runs=[], next=after)
+    billed = bill_cost_rows(repository, [change.cost for change in changes])
     entries = [
         RunCostsEntry(
             run_id=run_id,
@@ -414,25 +417,26 @@ def run_costs(
             updated_at=as_utc(group[0].updated_at),
             costs=[
                 RunCostItem(
-                    id=row.id,
-                    cost_type=row.cost_type,
-                    provider=row.provider,
-                    resource=row.resource,
-                    amount_usd=row.amount_usd,
-                    billed_usd=float(billed[row.id]),
-                    quantity=row.quantity,
-                    unit=row.unit,
+                    id=row.cost.id,
+                    cost_type=row.cost.cost_type,
+                    provider=row.cost.provider,
+                    resource=row.cost.resource,
+                    amount_usd=row.cost.amount_usd,
+                    billed_usd=float(billed[row.cost.id]),
+                    quantity=row.cost.quantity,
+                    unit=row.cost.unit,
                     placed_at=as_utc(row.placed_at),
                 )
                 for row in group
+                if row.counted
             ],
         )
-        for run_id, rows in groupby(changes, key=lambda row: row.run_id)
+        for run_id, rows in groupby(changes, key=lambda row: row.cost.benchmark_id)
         for group in [list(rows)]
     ]
     return RunCostsPage(
         runs=entries,
-        next=encode_cursor(entries[-1].updated_at, entries[-1].run_id) if entries else after,
+        next=encode_cursor(entries[-1].updated_at, entries[-1].run_id),
     )
 
 
@@ -484,6 +488,98 @@ def unmatched_sandbox_costs(
             if rows
             else after
         ),
+    )
+
+
+_DAYTONA_HOUR_CURSOR: TypeAdapter[tuple[datetime, str, str, datetime]] = TypeAdapter(
+    tuple[AwareDatetime, str, str, AwareDatetime]
+)
+_DAYTONA_LINK_CURSOR = TypeAdapter(tuple[int, str])
+
+
+_Cursor = TypeVar("_Cursor")
+
+
+def _decode_daytona_cursor(after: str | None, adapter: TypeAdapter[_Cursor]) -> _Cursor | None:
+    if not after:
+        return None
+    try:
+        return adapter.validate_json(base64.urlsafe_b64decode(after + "=" * (-len(after) % 4)))
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid cursor") from error
+
+
+def _encode_daytona_cursor(cursor: _Cursor, adapter: TypeAdapter[_Cursor]) -> str:
+    return base64.urlsafe_b64encode(adapter.dump_json(cursor)).decode().rstrip("=")
+
+
+class DaytonaSandboxHourRow(BaseModel):
+    organization_id: str
+    sandbox_id: str
+    hour: datetime
+    amount_usd: float | None
+    updated_at: datetime
+
+
+class DaytonaSandboxHoursPage(BaseModel):
+    rows: list[DaytonaSandboxHourRow]
+    next: str | None
+
+
+@router.get(
+    "/daytona-sandbox-hours",
+    description="List Daytona sandbox hours in `updated_at`, `organization_id`, `sandbox_id`, and `hour` order.",
+    responses={400: {"model": ErrorMessage, "description": "The `after` cursor is not one this route returned."}},
+)
+def daytona_sandbox_hours(
+    repository: CostRepositoryDependency,
+    after: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
+) -> DaytonaSandboxHoursPage:
+    rows = [
+        DaytonaSandboxHourRow(
+            organization_id=row.organization_id,
+            sandbox_id=row.sandbox_id,
+            hour=as_utc(row.hour),
+            amount_usd=row.amount_usd,
+            updated_at=as_utc(row.updated_at),
+        )
+        for row in repository.daytona_sandbox_hour_changes(
+            _decode_daytona_cursor(after, _DAYTONA_HOUR_CURSOR), datetime.now(UTC) - RUN_FEED_SETTLE_TIME, limit
+        )
+    ]
+    next_cursor = after
+    if rows:
+        last = rows[-1]
+        next_cursor = _encode_daytona_cursor(
+            (last.updated_at, last.organization_id, last.sandbox_id, last.hour), _DAYTONA_HOUR_CURSOR
+        )
+    return DaytonaSandboxHoursPage(rows=rows, next=next_cursor)
+
+
+class DaytonaSandboxLinkRow(BaseModel):
+    sandbox_id: str
+
+
+class DaytonaSandboxLinksPage(BaseModel):
+    rows: list[DaytonaSandboxLinkRow]
+    next: str | None
+
+
+@router.get(
+    "/daytona-sandbox-links",
+    description="List linked Daytona sandboxes in transaction order, then by `sandbox_id`.",
+    responses={400: {"model": ErrorMessage, "description": "The `after` cursor is not one this route returned."}},
+)
+def daytona_sandbox_links(
+    repository: CostRepositoryDependency,
+    after: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 1000,
+) -> DaytonaSandboxLinksPage:
+    rows = repository.daytona_sandbox_link_changes(_decode_daytona_cursor(after, _DAYTONA_LINK_CURSOR), limit)
+    return DaytonaSandboxLinksPage(
+        rows=[DaytonaSandboxLinkRow(sandbox_id=sandbox_id) for _, sandbox_id in rows],
+        next=_encode_daytona_cursor(rows[-1], _DAYTONA_LINK_CURSOR) if rows else after,
     )
 
 

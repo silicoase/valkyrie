@@ -317,7 +317,15 @@ class EgressProxyPolicy(SQLModel, table=True):
 
 class SandboxRecord(SQLModel, table=True):
     __tablename__ = "sandbox"
-    __table_args__ = (Index("ix_sandbox_benchmark_id", "benchmark_id"),)
+    __table_args__ = (
+        Index("ix_sandbox_benchmark_id", "benchmark_id"),
+        Index(
+            "ix_sandbox_daytona_link_xid_sandbox_id",
+            "link_xid",
+            "sandbox_id",
+            postgresql_where=text("provider = 'daytona'"),
+        ).ddl_if(dialect="postgresql"),
+    )
 
     provider: str = Field(primary_key=True)
     sandbox_id: str = Field(primary_key=True)
@@ -327,6 +335,9 @@ class SandboxRecord(SQLModel, table=True):
         default=None, sa_column=Column(DateTime(timezone=True), nullable=True, server_default=func.now())
     )
     attempt_id: str | None = None
+    link_xid: int = Field(
+        default=None, sa_column=Column(BigInteger, nullable=False, server_default=func.txid_current())
+    )
 
 
 class SandboxCheckpointRecord(SQLModel, table=True):
@@ -494,6 +505,19 @@ class SandboxCostCursor(SQLModel, table=True):
     next_hour: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
     recheck_24h: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     recheck_96h: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+
+
+class DaytonaSandboxHour(SQLModel, table=True):
+    __tablename__ = "daytona_sandbox_hour"
+    __table_args__ = (
+        Index("ix_daytona_sandbox_hour_updated_at", "updated_at", "organization_id", "sandbox_id", "hour"),
+    )
+
+    organization_id: str = Field(primary_key=True)
+    sandbox_id: str = Field(primary_key=True)
+    hour: datetime = Field(sa_column=Column(DateTime(timezone=True), primary_key=True))
+    amount_usd: float | None
+    updated_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
 
 
 class SandboxUnmatchedUsage(SQLModel, table=True):

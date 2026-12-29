@@ -25,6 +25,7 @@ from tracker.database.models import (
     Benchmark,
     Org,
     BenchmarkStatus,
+    DaytonaSandboxHour,
     ErrorResult,
     ExecutorDispatch,
     Project,
@@ -145,17 +146,11 @@ class RunResourceCostRow(NamedTuple):
 
 
 class RunCostChange(NamedTuple):
-    run_id: UUID
     org_id: UUID
     updated_at: datetime
-    id: UUID
-    cost_type: str
-    provider: str
-    resource: str | None
-    amount_usd: float
-    quantity: float | None
-    unit: str | None
+    cost: RunCost
     placed_at: datetime
+    counted: bool
 
 
 class UnmatchedSandboxCostChange(NamedTuple):
@@ -900,20 +895,15 @@ class CostRepository:
         page = page_query.subquery()
         query = (
             cast(Any, select)(
-                page.c.run_id,
                 col(Benchmark.org_id),
                 page.c.updated_at,
-                col(RunCost.id),
-                col(RunCost.cost_type),
-                col(RunCost.provider),
-                col(RunCost.resource),
-                col(RunCost.amount_usd),
-                col(RunCost.quantity),
-                col(RunCost.unit),
+                RunCost,
                 cost_placed_at(),
+                _counted(),
             )
-            .join(RunCost, (col(RunCost.benchmark_id) == page.c.run_id) & _counted())
+            .join_from(page, RunCost, col(RunCost.benchmark_id) == page.c.run_id)
             .join(Benchmark, col(Benchmark.id) == page.c.run_id)
+            .options(defer(cast(InstrumentedAttribute[datetime | None], RunCost.usage_end), raiseload=True))
             .order_by(page.c.updated_at, page.c.run_id, col(RunCost.id))
         )
         return [RunCostChange(*row) for row in cast(Any, self._session.exec(query)).all()]
@@ -1082,6 +1072,31 @@ class CostRepository:
         )
         return result.rowcount == 1
 
+    def record_daytona_sandbox_hours(
+        self, organization_id: str, hour: datetime, usage: dict[str, SandboxUsage | None]
+    ) -> None:
+        now = datetime.now(UTC)
+        for batch in batched(usage.items(), _SANDBOX_HOUR_COST_BATCH):
+            statement = insert(DaytonaSandboxHour).values(
+                [
+                    {
+                        "organization_id": organization_id,
+                        "sandbox_id": sandbox_id,
+                        "hour": hour,
+                        "amount_usd": observation.total_price if observation is not None else None,
+                        "updated_at": now,
+                    }
+                    for sandbox_id, observation in batch
+                ]
+            )
+            self._session.exec(
+                statement.on_conflict_do_update(
+                    index_elements=["organization_id", "sandbox_id", "hour"],
+                    set_={"amount_usd": statement.excluded.amount_usd, "updated_at": statement.excluded.updated_at},
+                    where=col(DaytonaSandboxHour.amount_usd).is_distinct_from(statement.excluded.amount_usd),
+                )
+            )
+
     def record_unmatched_usage(
         self, org_id: UUID, secret_name: str, hour: datetime, usage: Sequence[SandboxUsage | None]
     ) -> None:
@@ -1134,6 +1149,35 @@ class CostRepository:
                 > tuple_(literal(after[0]), literal(after[1]), literal(after[2]), literal(after[3]))
             )
         return [UnmatchedSandboxCostChange(*row) for row in cast(Any, self._session.exec(query)).all()]
+
+    def daytona_sandbox_hour_changes(
+        self, after: tuple[datetime, str, str, datetime] | None, before: datetime, limit: int
+    ) -> Sequence[DaytonaSandboxHour]:
+        order = (
+            col(DaytonaSandboxHour.updated_at),
+            col(DaytonaSandboxHour.organization_id),
+            col(DaytonaSandboxHour.sandbox_id),
+            col(DaytonaSandboxHour.hour),
+        )
+        query = select(DaytonaSandboxHour).where(order[0] < before).order_by(*order).limit(limit)
+        if after is not None:
+            query = query.where(tuple_(*order) > tuple_(*after))
+        return self._session.exec(query).all()
+
+    def daytona_sandbox_link_changes(self, after: tuple[int, str] | None, limit: int) -> list[tuple[int, str]]:
+        order = (col(SandboxRecord.link_xid), col(SandboxRecord.sandbox_id))
+        query = (
+            select(*order)
+            .where(
+                col(SandboxRecord.provider) == literal(DAYTONA_PROVIDER, literal_execute=True),
+                order[0] < func.txid_snapshot_xmin(func.txid_current_snapshot()),
+            )
+            .order_by(*order)
+            .limit(limit)
+        )
+        if after is not None:
+            query = query.where(tuple_(*order) > tuple_(*after))
+        return [(xid, sandbox_id) for xid, sandbox_id in self._session.exec(query).all()]
 
     def unmatched_usage(self, org_id: UUID, start: datetime, end: datetime) -> tuple[float, int]:
         total_usd, unpriced_sandboxes = self._session.exec(

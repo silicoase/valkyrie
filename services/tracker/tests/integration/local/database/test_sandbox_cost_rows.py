@@ -12,7 +12,7 @@ from tests.factories import make_benchmark
 from tracker.database.models import BenchmarkStatus, Org, OrgProviderSecret, RunCost, SandboxRecord
 from tracker.domain import SandboxResource
 from tracker.repositories.cost import CostRepository, SandboxDayTotalRow, SandboxUsage
-from tracker.sandbox_cost import HourReader, HourUsage
+from tracker.sandbox_cost import DaytonaHourReader, HourUsage
 
 
 @pytest.mark.description(
@@ -123,14 +123,14 @@ async def test_daytona_rechecks_reconcile_hourly_rows(postgres_engine: Engine, m
     fail_late_read = False
 
     @asynccontextmanager
-    async def open_usage(org: Org, secret: str) -> AsyncIterator[HourReader]:
+    async def open_usage(org: Org, secret: str) -> AsyncIterator[DaytonaHourReader]:
         async def read_hour(start: datetime, end: datetime) -> HourUsage:
             reads.append(start)
             if start == empty_hour and fail_late_read:
                 raise TimeoutError
             return snapshots.get(start, {})
 
-        yield read_hour
+        yield read_hour, f"daytona-{org.id}"
 
     async def sweep_at(now: datetime) -> list[datetime]:
         reads.clear()

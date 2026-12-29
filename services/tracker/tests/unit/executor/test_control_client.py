@@ -58,7 +58,10 @@ def _client(responses: list[Exception | httpx.Response], attempts: list[str]) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation, status", [("read_run_state", 503), ("queue-states", 503), ("monitor_tasks", 500)])
+@pytest.mark.parametrize(
+    "operation, status",
+    [("read_run_state", 503), ("queue-prepare", 503), ("queue-states", 503), ("monitor_tasks", 500)],
+)
 @pytest.mark.description("A retry-safe operation survives read timeouts and temporary errors within its retry budget.")
 async def test_retry_safe_operation_survives_transient_control_failures(
     monkeypatch: pytest.MonkeyPatch, operation: str, status: int

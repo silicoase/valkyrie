@@ -55,6 +55,7 @@ RETRYABLE_OPERATIONS = frozenset(
         "queue-clear",
         "queue-clock",
         "queue-eligibility",
+        "queue-prepare",
         "queue-release-grading",
         "queue-round",
         "queue-state",
