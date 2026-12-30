@@ -272,6 +272,7 @@ from tracker.runtime.artifacts import (
     agent_bundle_key,
     benchmark_agent_bundle_key,
     copy_agent_to_benchmark,
+    discard_agent_copy,
 )
 from tracker.runtime.artifacts import (
     benchmark_prefix as benchmark_artifact_prefix,
@@ -285,7 +286,7 @@ from tracker.runtime.secrets import (
     validate_provider_secret_type,
 )
 from tracker.runtime.services import RuntimeServices
-from tracker.runtime.storage import ObjectReader, ObjectStore, StoredObject, StoredObjectCopy
+from tracker.runtime.storage import ObjectReader, ObjectStore, StoredObject
 from tracker.scheduler.coordinator import SharedPoolScheduler
 from tracker.scheduler.service_capacity import API_WAKE_SECONDS, ServiceCapacityScheduler, wake_benchmark_service
 from tracker.secret_access import (
@@ -776,27 +777,6 @@ async def _enqueue_executor_dispatch(
     return cancellation
 
 
-async def _delete_uncommitted_agent_copy(
-    *,
-    created_copy: StoredObjectCopy | None,
-    benchmark_id: UUID,
-    request: StartBenchmarkRequest,
-    object_store: ObjectStore,
-) -> None:
-    if created_copy is None:
-        return
-    try:
-        await object_store.delete(
-            benchmark_agent_bundle_key(str(benchmark_id), request.contract.name),
-            deletion_token=created_copy.deletion_token,
-        )
-    except Exception:
-        logger.exception(
-            "Failed to delete uncommitted benchmark agent copy",
-            extra={"benchmark_id": str(benchmark_id)},
-        )
-
-
 def _start_admission_is_absent(
     bind: Engine | Connection,
     *,
@@ -821,10 +801,7 @@ async def _rollback_failed_start_admission(
     *,
     benchmark_id: UUID,
     dispatch_id: UUID,
-    created_copy: StoredObjectCopy | None,
-    request: StartBenchmarkRequest,
-    object_store: ObjectStore,
-    slot_copies: AsyncExitStack | None = None,
+    copies: AsyncExitStack,
 ) -> None:
     try:
         session.rollback()
@@ -841,15 +818,7 @@ async def _rollback_failed_start_admission(
         dispatch_id=dispatch_id,
     ):
         return
-    if slot_copies is not None:
-        await slot_copies.aclose()
-        return
-    await _delete_uncommitted_agent_copy(
-        created_copy=created_copy,
-        benchmark_id=benchmark_id,
-        request=request,
-        object_store=object_store,
-    )
+    await copies.aclose()
 
 
 @app.exception_handler(SecretNotFoundError)
@@ -1858,7 +1827,22 @@ async def _start_run(
                 detail="Queue priority requires a sandbox provider configured for admission",
             )
 
-    if slots is not None or request.contract.agent_release is not None:
+    needs_copy = slots is None and request.contract.agent_release is None and not oracle
+    if (
+        needs_copy
+        and aws_runtime is not None
+        and not await object_store.exists(agent_bundle_key(request.contract.name))
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Agent '{request.contract.name}' is not in your organization's agent library. Push it first.",
+        )
+
+    if (
+        slots is not None
+        or request.contract.agent_release is not None
+        or not (request.contract.install_cmd or request.contract.run_cmd)
+    ):
         if slots is not None:
             assert rollback is not None
             admission_run_id = uuid4()
@@ -1873,56 +1857,19 @@ async def _start_run(
                     )
             except (BundlerError, InvalidSandboxConfigurationError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        else:
+        elif request.contract.agent_release is not None:
             with storage_errors("Retained agent release"):
                 request = request.model_copy(
                     update={"contract": await resolve_agent_release(object_store, request.contract)}
                 )
+        else:
+            request = request.model_copy(update={"contract": await _resolve_contract_from_s3(request, object_store)})
         try:
             validate_secret_env_names(request.contract.secrets)
+            if aws_runtime is not None:
+                validate_managed_execution_request(request)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if aws_runtime is not None:
-            try:
-                validate_managed_execution_request(request)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if not reads_secrets_file(request.properties):
-            request = _authorize_secret_names(
-                request,
-                run_starter.org,
-                provider_secret_names=provider_secret_names,
-                allowed_gateway_secrets=allowed_gateway_secrets,
-            )
-
-    if (
-        slots is None
-        and request.contract.agent_release is None
-        and aws_runtime is not None
-        and not oracle
-        and not await object_store.exists(agent_bundle_key(request.contract.name))
-    ):
-        raise HTTPException(
-            status_code=404,
-            detail=f"Agent '{request.contract.name}' is not in your organization's agent library. Push it first.",
-        )
-
-    if (
-        slots is None
-        and request.contract.agent_release is None
-        and not request.contract.install_cmd
-        and not request.contract.run_cmd
-    ):
-        request = request.model_copy(update={"contract": await _resolve_contract_from_s3(request, object_store)})
-        try:
-            validate_secret_env_names(request.contract.secrets)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        if aws_runtime is not None:
-            try:
-                validate_managed_execution_request(request)
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not reads_secrets_file(request.properties):
             request = _authorize_secret_names(
                 request,
@@ -2047,15 +1994,13 @@ async def _start_run(
     elif admission_run_id is not None:
         benchmark_row.id = admission_run_id
     dispatch_id = uuid4()
-    created_agent_copy: StoredObjectCopy | None = None
-    slot_copies = rollback.pop_all() if slots is not None and rollback is not None else None
+    copies = rollback.pop_all() if rollback is not None else AsyncExitStack()
     try:
-        if slots is None and request.contract.agent_release is None and not oracle:
-            created_agent_copy = await copy_agent_to_benchmark(
-                object_store,
-                str(benchmark_row.id),
-                request.contract.name,
-            )
+        if needs_copy:
+            name = request.contract.name
+            copied = await copy_agent_to_benchmark(object_store, str(benchmark_row.id), name)
+            if copied is not None:
+                copies.push_async_callback(discard_agent_copy, object_store, str(benchmark_row.id), name, copied)
         telemetry_context = _executor_telemetry_context()
         commit_task = asyncio.create_task(
             asyncio.to_thread(
@@ -2097,10 +2042,7 @@ async def _start_run(
                 session,
                 benchmark_id=benchmark_row.id,
                 dispatch_id=dispatch_id,
-                created_copy=created_agent_copy,
-                slot_copies=slot_copies,
-                request=request,
-                object_store=object_store,
+                copies=copies,
             )
         if cancellation_after_failure is not None:
             raise cancellation_after_failure from exc

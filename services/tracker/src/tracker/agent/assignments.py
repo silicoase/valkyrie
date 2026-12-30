@@ -9,7 +9,7 @@ from tracker.agent.releases import resolve_agent_release
 from tracker.agent.schemas import validate_agent_name
 from tracker.clients.model_gateway import MODEL_GATEWAY_API_KEY
 from tracker.exceptions import InvalidSandboxConfigurationError
-from tracker.runtime.artifacts import benchmark_agent_bundle_key, copy_agent_to_benchmark
+from tracker.runtime.artifacts import copy_agent_to_benchmark, discard_agent_copy
 from tracker.runtime.storage import ObjectStore
 from tracker.secret_access import validate_secret_env_names
 from tracker.services.datasets.oracle import ORACLE_AGENT
@@ -85,11 +85,8 @@ class SlottedRunRequest(BenchmarkRunRequest[AgentAssignments]):
             for name in sorted(names):
                 copied = await copy_agent_to_benchmark(store, run_id, name)
                 if copied is not None:
-                    cleanup.push_async_callback(
-                        store.delete, benchmark_agent_bundle_key(run_id, name), deletion_token=copied.deletion_token
-                    )
-            resolved = await self.resolve_agents(store, benchmark_id=run_id)
-            agents = resolved.contract
+                    cleanup.push_async_callback(discard_agent_copy, store, run_id, name, copied)
+            agents = (await self.resolve_agents(store, benchmark_id=run_id)).contract
             if options is not None and options.contract.secrets:
                 for agent in agents.values():
                     agent.secrets = agent.secrets | options.contract.secrets

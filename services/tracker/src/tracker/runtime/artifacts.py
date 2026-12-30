@@ -1,3 +1,4 @@
+import logging
 import re
 from datetime import UTC, datetime
 
@@ -104,6 +105,16 @@ async def copy_agent_to_benchmark(
         return None
 
     return await store.copy(source_key, destination_key)
+
+
+async def discard_agent_copy(store: ObjectStore, benchmark_id: str, name: str, copy: StoredObjectCopy) -> None:
+    try:
+        await store.delete(benchmark_agent_bundle_key(benchmark_id, name), deletion_token=copy.deletion_token)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Failed to delete uncommitted benchmark agent copy",
+            extra={"benchmark_id": benchmark_id, "agent_name": name},
+        )
 
 
 async def list_agents(store: ObjectStore) -> list[tuple[str, datetime | None]]:

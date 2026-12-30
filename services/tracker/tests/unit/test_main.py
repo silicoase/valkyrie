@@ -6,6 +6,7 @@ import tarfile
 import time
 import zipfile
 from collections.abc import Generator
+from contextlib import AsyncExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -2243,7 +2244,6 @@ class TestTrackerAPI:
     @pytest.mark.description("A failed rollback on start keeps the copy.")
     async def test_start_rollback_failure_retains_copy(
         self,
-        contract: AgentContractRequest,
         database_session: Session,
         monkeypatch: MonkeyPatch,
     ) -> None:
@@ -2252,20 +2252,14 @@ class TestTrackerAPI:
         delete_agent_copy = AsyncMock()
         monkeypatch.setattr(database_session, "rollback", rollback)
         monkeypatch.setattr(main_module, "_start_admission_is_absent", verify_absent)
-        monkeypatch.setattr(main_module.S3ObjectStore, "delete", delete_agent_copy)
+        copies = AsyncExitStack()
+        copies.push_async_callback(delete_agent_copy)
 
         await main_module._rollback_failed_start_admission(  # pyright: ignore[reportPrivateUsage]
             database_session,
             benchmark_id=uuid4(),
             dispatch_id=uuid4(),
-            created_copy=StoredObjectCopy(deletion_token="copy-version"),
-            request=StartBenchmarkRequest(
-                contract=contract,
-                benchmark_name="swebench",
-                sandbox_provider="daytona",
-                sandbox_provider_secret_name="provider-secret",
-            ),
-            object_store=main_module.S3ObjectStore(_managed_test_runtime("test-bucket")),
+            copies=copies,
         )
 
         rollback.assert_called_once_with()
