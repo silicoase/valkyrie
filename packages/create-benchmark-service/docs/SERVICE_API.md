@@ -127,7 +127,7 @@ These Pydantic models (in `schemas.py`) make up the requests and responses.
   - [Credited generation](CREDITED_GENERATION.md) covers `credited_generation` and `episode`.
   - Set `agent_slots=["proposer", "responder"]` to declare the participants for direct execution. Omit `agent_slots` for single-agent tasks and tasks with an `episode`.
   - Supply at least one name, unique ignoring case. Start each name with an ASCII letter or digit and use only ASCII letters, digits, `_`, `.`, or `-`.
-  - The evaluator must supply an assignment for each declared name exactly as written. Tracker currently rejects slotted tasks until run requests support these assignments.
+  - The evaluator must supply an assignment for each declared name exactly as written. After setup, Tracker runs the agents concurrently, each in the Compose service with the same name as its slot.
 - **`agent_install_order`**: `"before_setup"` (the default) installs agent dependencies before benchmark setup, and `"after_setup"` lets setup prepare the environment first.
 - **`mcp_servers`**, **`skills_dir`**, **`task_dir`**: what the task gives its agent, left out of the response when unset. The caller passes them on, so the service writes no agent-specific config.
   - `mcp_servers` is a list of `MCPServer(name, transport, url, command, args, headers)`, with the fields of `[[environment.mcp_servers]]` in a Harbor `task.toml`.

@@ -13,6 +13,7 @@ Self-contained reference agents and datasets showing the main patterns for build
 
 | Path | Pattern | What it shows |
 | --- | --- | --- |
+| [`ultimatum/`](ultimatum/) | Native benchmark service | Two independently selected agents split $10 in one shared task |
 | `hello/` | Minimal task | Single hello-world task for local Docker smoke tests |
 | `datasets/opencode-llm-judge/` | Agentic eval + LLM judge | Two coding and ops tasks graded against structured JSON rubrics using `[verifier] models` |
 | `datasets/custom-harness-eval/` | Custom harness eval | Two multi-step debugging tasks designed to exercise a custom tool-use rollout loop |

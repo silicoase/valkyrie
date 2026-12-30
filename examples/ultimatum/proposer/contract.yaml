@@ -1,0 +1,9 @@
+name: offer
+install_cmd: "true"
+run_cmd: |
+  set -eu
+  cat {problem_statement_path}
+  echo {amount} > /offer/pending
+  mv /offer/pending /offer/amount
+kwargs:
+  amount: {type: int, required: false, default: 3}

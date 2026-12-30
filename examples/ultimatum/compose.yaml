@@ -1,0 +1,17 @@
+x-player: &player
+  image: python:3.12-slim-bookworm
+  working_dir: /task
+  command: ["sleep", "infinity"]
+  network_mode: none
+  init: true
+
+services:
+  proposer:
+    <<: *player
+    volumes: ["offer:/offer"]
+  responder:
+    <<: *player
+    volumes: ["offer:/offer:ro"]
+
+volumes:
+  offer:

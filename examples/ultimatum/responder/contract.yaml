@@ -1,0 +1,12 @@
+name: threshold
+install_cmd: "true"
+run_cmd: |
+  set -eu
+  cat {problem_statement_path}
+  until test -f /offer/amount; do sleep 0.1; done
+  amount=$(cat /offer/amount)
+  decision=reject
+  if test "$amount" -ge {minimum}; then decision=accept; fi
+  echo "$amount $decision" > /task/decision
+kwargs:
+  minimum: {type: int, required: false, default: 3}
