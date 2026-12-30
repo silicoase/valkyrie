@@ -352,6 +352,9 @@ class MCPServer(BaseModel):
         return self
 
 
+AgentSlotName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")]
+
+
 class RetrieveTaskResponse(BaseModel):
     """
     Response containing task metadata and setup requirements.
@@ -369,6 +372,12 @@ class RetrieveTaskResponse(BaseModel):
     )
     credited_generation: CreditedGeneration | None = None
     episode: Episode | None = None
+    agent_slots: list[AgentSlotName] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        min_length=1,
+        description="Names of the participants the evaluator must assign for direct execution.",
+    )
     resources: Resources = Field(description="Computational resources needed")
     agent_install_order: AgentInstallOrder = Field(
         default="before_setup",
@@ -428,6 +437,16 @@ class RetrieveTaskResponse(BaseModel):
             "the caller hands the path to the agent, so no agent has a fixed path"
         ),
     )
+
+    @model_validator(mode="after")
+    def validate_agent_slots(self) -> "RetrieveTaskResponse":
+        if self.agent_slots is None:
+            return self
+        if self.episode is not None:
+            raise ValueError("agent_slots and episode are mutually exclusive")
+        if len({name.casefold() for name in self.agent_slots}) != len(self.agent_slots):
+            raise ValueError("agent_slots must be unique ignoring case")
+        return self
 
     @model_validator(mode="after")
     def require_episode_stage_protocol(self) -> "RetrieveTaskResponse":

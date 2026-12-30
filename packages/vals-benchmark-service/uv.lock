@@ -511,7 +511,7 @@ wheels = [
 
 [[package]]
 name = "create-benchmark-service"
-version = "0.89.0"
+version = "0.90.0"
 source = { editable = "../create-benchmark-service" }
 dependencies = [
     { name = "aiodocker" },

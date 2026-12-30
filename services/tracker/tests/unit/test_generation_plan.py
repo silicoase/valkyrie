@@ -2,6 +2,7 @@ import pytest
 
 from benchmark_service.sandbox.types import ImageSource, Resources
 from benchmark_service.schemas import CreditedGeneration, Episode, RetrieveTaskResponse
+from tracker.exceptions import InvalidSandboxConfigurationError
 from tracker.generation_plan import GenerationPlan
 
 
@@ -36,3 +37,42 @@ def test_task_normalizes_default_clock_and_staging(
 
     assert plan.allowance_seconds == expected_allowance
     assert plan.staged is expected_staged
+
+
+def _task_with_slots(names: list[str] | None) -> RetrieveTaskResponse:
+    return RetrieveTaskResponse(
+        source=ImageSource(image="test-image:latest"),
+        problem_path="/task/problem.txt",
+        cwd="/task",
+        resources=Resources(vcpu=2, memory=4, disk=5),
+        agent_slots=names,
+        agent_timeout=12,
+    )
+
+
+@pytest.mark.description("The evaluator can assign the declared names in any order under one task deadline.")
+def test_agent_slot_assignments() -> None:
+    plan = GenerationPlan.from_task(_task_with_slots(["seller", "buyer"]), assigned_slots={"buyer", "seller"})
+    assert plan.allowance_seconds == 12
+    assert plan.episode is None
+
+
+@pytest.mark.description("A slotted task cannot silently fall back to the single agent.")
+def test_no_agent_slot_assignments() -> None:
+    with pytest.raises(InvalidSandboxConfigurationError, match="Expected agent slots"):
+        GenerationPlan.from_task(_task_with_slots(["seller", "buyer"]))
+
+
+@pytest.mark.description("A run rejects missing, extra, or incorrectly named agent assignments.")
+@pytest.mark.parametrize(
+    ("declared", "assigned"),
+    [
+        (["a", "b"], {"a"}),
+        (["a"], {"a", "b"}),
+        (["a"], {"A"}),
+        (None, {"a"}),
+    ],
+)
+def test_mismatched_agent_slots(declared: list[str] | None, assigned: set[str]) -> None:
+    with pytest.raises(InvalidSandboxConfigurationError, match="Expected agent slots"):
+        GenerationPlan.from_task(_task_with_slots(declared), assigned_slots=assigned)

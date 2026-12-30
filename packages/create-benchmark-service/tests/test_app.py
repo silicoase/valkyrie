@@ -6,6 +6,7 @@ from typing import Any, cast
 import pytest
 from fastapi import WebSocket
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from benchmark_service.app import BenchmarkServiceApp, send_json_if_connected
@@ -124,6 +125,7 @@ def test_retrieve_task(client: TestClient) -> None:
     response = client.get("/retrieve-task/", params={"task_id": "task-1"})
     assert response.status_code == 200
     data = response.json()
+    assert "agent_slots" not in data
     assert data["problem_path"] == "/tmp/problem_statement.txt"
     assert data["source"] == {"type": "image", "image": "python:3.12-slim"}
     assert data["docker_image"] == "python:3.12-slim"
@@ -142,6 +144,41 @@ def test_retrieve_task(client: TestClient) -> None:
     restored = RetrieveTaskResponse.model_validate(data)
     assert restored.egress.setup_task is None
     assert restored.egress.evaluation is None
+
+
+@pytest.mark.description("The task response preserves the names and order of the declared participants.")
+def test_retrieve_task_agent_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    class SlottedBenchmark(StubBenchmark):
+        async def retrieve_task(
+            self, task_id: str, skip_validation: bool = False, dataset: str | None = None
+        ) -> RetrieveTaskResponse:
+            response = await super().retrieve_task(task_id, skip_validation, dataset)
+            return response.model_copy(update={"agent_slots": ["seller-1", "buyer_2"]})
+
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+    with TestClient(BenchmarkServiceApp(SlottedBenchmark)) as client:
+        response = client.get("/retrieve-task/", params={"task_id": "task-1"})
+
+    assert response.status_code == 200
+    assert RetrieveTaskResponse.model_validate_json(response.content).agent_slots == ["seller-1", "buyer_2"]
+
+
+@pytest.mark.description("A task rejects empty slot lists, invalid names, and duplicate names regardless of case.")
+@pytest.mark.parametrize("slots", [[], [""], ["../a"], ["two words"], ["a", "a"], ["a", "A"]])
+def test_invalid_agent_slots(client: TestClient, slots: list[str]) -> None:
+    task = client.get("/retrieve-task/", params={"task_id": "task-1"}).json()
+    with pytest.raises(ValidationError, match="agent_slots"):
+        RetrieveTaskResponse.model_validate({**task, "agent_slots": slots})
+
+
+@pytest.mark.description("An episode cannot also declare direct agent slots.")
+def test_episode_with_agent_slots(client: TestClient) -> None:
+    task = client.get("/retrieve-task/", params={"task_id": "task-1"}).json()
+    task["credited_generation"] = {"allowance_seconds": 30, "stage_protocol": "valkyrie-stage/1"}
+    task["episode"] = {"command": "run-stage", "parallel_agents": 2}
+    assert RetrieveTaskResponse.model_validate(task).agent_slots is None
+    with pytest.raises(ValidationError, match="agent_slots and episode"):
+        RetrieveTaskResponse.model_validate({**task, "agent_slots": ["a", "b"]})
 
 
 def test_retrieve_task_credited_generation_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
