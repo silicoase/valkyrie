@@ -16,6 +16,7 @@ from sqlmodel import Session, select
 
 from main import app
 from tests.utils import TEST_ORG_ID
+from tracker.agent.assignments import SlottedRunRequest
 from tracker.auth.identity import RequestIdentity, get_current_org
 from tracker.clients.task_service import TaskService
 from tracker.clients.model_gateway import tenant
@@ -155,7 +156,7 @@ def create_task_environment(
 
 
 async def run_process_task(
-    start_benchmark_request: StartBenchmarkRequest,
+    start_benchmark_request: StartBenchmarkRequest | SlottedRunRequest,
     task_row: Task,
     benchmark_id: UUID,
     runtime_services: RuntimeServices,

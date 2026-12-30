@@ -841,6 +841,7 @@ class Benchmark(SQLModel, table=True):
             environment=self.arguments.environment,
             properties=self.arguments.properties,
             contract=self.arguments.contract,
+            slot_contracts=self.arguments.slot_contracts,
             benchmark_name=self.name,
             concurrency=self.arguments.concurrency if concurrency is None else concurrency,
             label=self.label,

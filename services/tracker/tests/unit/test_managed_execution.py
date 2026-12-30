@@ -298,6 +298,27 @@ def test_taskiq_adapter_rejects_mixed_and_invalid_managed_inputs(contract: Agent
         _parse_queued_execution(None, None, None, context_without_provider)
 
 
+@pytest.mark.description("The worker rejects a dispatch that drops or swaps saved agent slots before starting a task.")
+@pytest.mark.parametrize("drop", [True, False], ids=["missing", "swapped"])
+async def test_mismatched_dispatch_slots(control_postgres_session: Session, bound_controls: Any, drop: bool) -> None:
+    proposer = AgentContractRequest(name="alpha", run_cmd="offer")
+    responder = AgentContractRequest(name="beta", run_cmd="reply")
+    request = _managed_request(AgentContractRequest(name="multi-agent"))
+    request.slot_contracts = {"proposer": proposer, "responder": responder}
+    run = _persist_benchmark(control_postgres_session, request)
+    swapped = {"proposer": responder, "responder": proposer}
+    queued = request.model_copy(update={"slot_contracts": None if drop else swapped})
+
+    await process_benchmark(
+        execution_context_json=_execution_context(queued, run.id),
+        **bound_controls(run, session=control_postgres_session),
+    )
+
+    control_postgres_session.refresh(run)
+    assert run.status == BenchmarkStatus.ERROR
+    assert "Queued agent slots do not match" in (run.error_message or "")
+
+
 @pytest.mark.description("A queued execution that fails to parse marks the run as an error.")
 async def test_queued_execution_parse_failure_marks_run_error(
     contract: AgentContractRequest,

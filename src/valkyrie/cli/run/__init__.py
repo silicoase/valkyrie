@@ -28,7 +28,7 @@ from valkyrie.cli.lazy import LazyGroup
         ),
         "resume": ("valkyrie.cli.run.resume:resume", "Resume a run's stopped tasks by its ID."),
         "retry": ("valkyrie.cli.run.resume:retry_command", "Retry a run's errored tasks by its ID."),
-        "start": ("valkyrie.cli.run.start:start", "Start a run of an agent on a benchmark."),
+        "start": ("valkyrie.cli.run.start:start", "Start a benchmark run with one agent or a set of named slots."),
         "stop": ("valkyrie.cli.run.stop:stop", "Stop a run by its ID."),
         "update": (
             "valkyrie.cli.run.update:update",

@@ -8,6 +8,8 @@ from tracker.archives import open_archive
 from tracker.agent.archive import load_contract_yaml, read_contract_member
 from tracker.agent.schemas import AgentConfig, AgentContract
 from tracker.exceptions import BundlerError, ContractValidationError
+from tracker.runtime.artifacts import agent_bundle_key, benchmark_agent_bundle_key
+from tracker.runtime.storage import ObjectStore
 from tracker.types import AgentContractRequest
 
 
@@ -24,6 +26,24 @@ def read_agent_name(agent_dir: Path) -> str:
                 raise BundlerError(f"Invalid contract file '{contract_file}': {e}") from e
 
     raise BundlerError(f"No contract file found in agent directory '{agent_dir}'")
+
+
+async def resolve_uploaded_agent(
+    store: ObjectStore, contract: AgentContractRequest, *, benchmark_id: str | None = None
+) -> AgentContractRequest:
+    key = (
+        agent_bundle_key(contract.name)
+        if benchmark_id is None
+        else benchmark_agent_bundle_key(benchmark_id, contract.name)
+    )
+    resolved = get_contract_from_zip_bytes(
+        contract.name,
+        await store.get_bytes(key),
+        AgentConfig(model=contract.model, kwargs=dict(contract.kwargs)),
+    )
+    resolved.secrets = {**resolved.secrets, **contract.secrets}
+    resolved.inference_settings_attested = True
+    return resolved
 
 
 def get_contract_from_zip_bytes(agent_name: str, zip_bytes: bytes, agent_config: AgentConfig) -> AgentContractRequest:

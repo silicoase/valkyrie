@@ -163,7 +163,7 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
 
 @click.command(
     help=(
-        "Start a run of an agent on a benchmark.\n"
+        "Start a benchmark run with one agent or a set of named slots.\n"
         "\n"
         "Example:\n"
         "    valkyrie run start --agent agents/claude_code --benchmark swebench --project router-bench --concurrency 5"
@@ -172,8 +172,31 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
 @click.option(
     "--agent",
     type=str,
-    required=True,
-    help="Published agent name or local agent path (e.g., claude_code or ./claude_code), or oracle to run each task's solution.",
+    help="Published agent name, local agent path, or `oracle` to run each task's solution. Required unless using `--slot`.",
+)
+@click.option(
+    "--slot",
+    "slots",
+    type=(str, str),
+    multiple=True,
+    metavar="SLOT AGENT",
+    help="Assign a published agent to a named slot. Repeat once per slot in the benchmark service task.",
+)
+@click.option(
+    "--slot-model",
+    "slot_models",
+    type=(str, str),
+    multiple=True,
+    metavar="SLOT MODEL",
+    help="Model for one named slot. Defaults to the agent's own setting.",
+)
+@click.option(
+    "--slot-kwarg",
+    "slot_kwargs",
+    type=(str, str, str),
+    multiple=True,
+    metavar="SLOT KEY VALUE",
+    help="Argument for one named slot. Repeat for additional arguments.",
 )
 @click.option("--agent-release", default=None, help="Saved agent version. Valkyrie verifies and records its checksum.")
 @click.option("--agent-sha256", default=None, help="Optional expected SHA-256 of the saved agent ZIP.")
@@ -303,7 +326,10 @@ def _dataset_reference(dataset: str | None, benchmark: str | None) -> HostedData
 @click.option("--open", "open_browser", is_flag=True, help="Open the started run or run group in your browser.")
 @json_option(stream=True)
 def start(
-    agent: str,
+    agent: str | None,
+    slots: tuple[tuple[str, str], ...],
+    slot_models: tuple[tuple[str, str], ...],
+    slot_kwargs: tuple[tuple[str, str, str], ...],
     agent_release: str | None,
     agent_sha256: str | None,
     models: tuple[str, ...],
@@ -349,7 +375,17 @@ def start(
     if reference is not None and monitoring is not None:
         raise click.UsageError("--monitor cannot be used with a pushed dataset or a folder")
     formatted_task_ids = resolve_task_ids(task_ids)
-    agent_dir = _local_agent_dir(agent)
+    if slots:
+        if agent is not None or agent_release or agent_sha256 or models or kwargs:
+            raise click.UsageError("Use --slot with --slot-model and --slot-kwarg instead of single-agent options.")
+        if reference is not None or launch:
+            raise click.UsageError("--slot requires one benchmark service run without a run group.")
+    elif slot_models or slot_kwargs:
+        raise click.UsageError("--slot-model and --slot-kwarg require --slot.")
+    elif agent is None:
+        raise click.UsageError("Provide --agent or at least one --slot.")
+    assignments = _slot_contracts(slots, slot_models, slot_kwargs)
+    agent_dir = _local_agent_dir(agent) if agent is not None else None
     if agent_sha256 and not agent_release:
         raise click.UsageError("--agent-sha256 requires --agent-release")
     if agent_release and agent_dir is not None:
@@ -381,7 +417,7 @@ def start(
             return await client.datasets.start_run(selected_agent, reference, benchmark=benchmark, **shared_options)
         assert benchmark is not None
         return await client.runs.start(
-            selected_agent,
+            assignments or selected_agent,
             benchmark,
             dataset=dataset,
             dataset_version=dataset_version,
@@ -399,9 +435,20 @@ def start(
         elif isinstance(reference, LocalDataset):
             shown_benchmark, shown_dataset = benchmark or folder_run_name(reference.path), reference.path
         format_run_start_details(shown_benchmark, shown_dataset, concurrency, slice_str, task_ids_display, priority)
-        format_agent_start_details(agent, model, secrets, kwargs, dict(headers))
-
-        agent_name = await _publish_local_agent(client, agent_dir, model, kwargs) if agent_dir else agent
+        if assignments:
+            details(
+                "Agent slots",
+                [
+                    (slot, f"{item.name} ({item.model})" if item.model else item.name)
+                    for slot, item in assignments.items()
+                ],
+                err=True,
+            )
+            agent_name = ", ".join(assignments)
+        else:
+            assert agent is not None
+            format_agent_start_details(agent, model, secrets, kwargs, dict(headers))
+            agent_name = await _publish_local_agent(client, agent_dir, model, kwargs) if agent_dir else agent
         if launch:
             return await launch_group(client, agent_name, shown_benchmark)
         click.echo(f"{_CLEAR_LINE}Starting run for: {agent_name}...", nl=False, err=True)
@@ -489,6 +536,37 @@ def start(
     emit({"run_ids": run_ids}, output_format)
     if follow:
         follow_run_status(run_ids[0], output_format="jsonl" if output_format == "jsonl" else "text")
+
+
+def _slot_contracts(
+    slots: tuple[tuple[str, str], ...],
+    models: tuple[tuple[str, str], ...],
+    kwargs: tuple[tuple[str, str, str], ...],
+) -> dict[str, AgentContractRequest]:
+    import re
+
+    contracts: dict[str, AgentContractRequest] = {}
+    if len({name.casefold() for name, _ in slots}) != len(slots):
+        raise click.UsageError("Each --slot name must be unique ignoring case.")
+    for slot, agent in slots:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", slot):
+            raise click.UsageError(f"Invalid slot name: {slot!r}.")
+        if not re.fullmatch(r"[a-zA-Z0-9_.-]+", agent) or agent in {".", "..", "oracle"}:
+            raise click.UsageError(f"Slot {slot!r} requires a published agent name.")
+        contracts[slot] = AgentContractRequest(name=agent)
+    for slot, model in models:
+        if slot not in contracts:
+            raise click.UsageError(f"Unknown slot {slot!r} in --slot-model.")
+        if contracts[slot].model is not None:
+            raise click.UsageError(f"Only one model can be selected for slot {slot!r}.")
+        contracts[slot].model = model
+    for slot, key, value in kwargs:
+        if slot not in contracts:
+            raise click.UsageError(f"Unknown slot {slot!r} in --slot-kwarg.")
+        if key == "model" or key in contracts[slot].kwargs:
+            raise click.UsageError("Use --slot-model for models and set each argument once per slot.")
+        contracts[slot].kwargs[key] = value
+    return contracts
 
 
 def _local_agent_dir(agent: str) -> Path | None:

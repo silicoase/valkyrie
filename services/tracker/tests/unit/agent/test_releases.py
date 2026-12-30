@@ -5,13 +5,15 @@ import zipfile
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 from benchmark_service import Sandbox
 
 import pytest
 
+from tracker.agent.assignments import SlottedRunRequest
 from tracker.agent.releases import preserve_attempt_outputs, resolve_agent_release, retained_agent_key, validate_archive
-from tracker.types import AgentContractRequest, AgentReleaseSelection
+from tracker.types import AgentContractRequest, AgentReleaseSelection, RunExecutionRequest
 from tracker.local.storage import FilesystemObjectStore
 from tracker.sandbox import upload_agent_artifacts
 
@@ -28,6 +30,30 @@ def archive(command: str) -> bytes:
 
 
 class TestRetainedRelease:
+    @pytest.mark.description("Dispatch preserves two different releases of the same package without a current upload.")
+    async def test_slot_releases(self, tmp_path: Path) -> None:
+        store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+        agents: dict[str, AgentContractRequest] = {}
+        digests: dict[str, str] = {}
+        for slot, version in (("left", "A1"), ("right", "A2")):
+            content = archive(f"echo {version}")
+            digests[slot] = hashlib.sha256(content).hexdigest()
+            release = AgentReleaseSelection(reference=version)
+            agents[slot] = AgentContractRequest(name="example", agent_release=release)
+            receipt = {"schema_version": 1, "agent": "example", "archive": "example.zip", "sha256": digests[slot]}
+            await store.put_bytes(f"agent-releases/example/{version}/release.json", json.dumps(receipt).encode())
+            await store.put_bytes(f"agent-releases/example/{version}/{digests[slot]}.zip", content)
+
+        request = SlottedRunRequest(benchmark_name="trade", contract=agents)
+        prepared = await request.prepare_execution(store, uuid4())
+        restored = RunExecutionRequest.model_validate_json(prepared.model_dump_json()).task_contract
+        assert isinstance(restored, dict)
+        assert restored["left"].run_cmd == "echo A1 {problem_statement_path}"
+        assert restored["right"].run_cmd == "echo A2 {problem_statement_path}"
+        for slot, agent in restored.items():
+            assert agent.agent_release is not None
+            assert agent.agent_release.archive_sha256 == digests[slot]
+
     @pytest.mark.description("A saved version keeps the same files and configuration when the agent alias changes.")
     @pytest.mark.parametrize("model", [None, "evaluated-model"])
     @pytest.mark.parametrize("explicit_digest", [False, True])

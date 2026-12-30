@@ -36,6 +36,7 @@ from valkyrie.sdk.models import (
     RunStreamEvent,
     S3UploadResultsResponse,
     RunMonitoring,
+    SlottedRunRequest,
     StartBenchmarkRequest,
     StartBenchmarkResponse,
     RescoreBenchmarkResponse,
@@ -112,7 +113,7 @@ class RunsResource:
 
     async def start(
         self,
-        agent: str | AgentContractRequest,
+        agent: str | AgentContractRequest | Mapping[str, str | AgentContractRequest],
         benchmark: str,
         *,
         model: str | None = None,
@@ -134,7 +135,42 @@ class RunsResource:
         project: str | None = None,
         monitoring: RunMonitoring | None = None,
     ) -> StartBenchmarkResponse:
-        """Start a run from an uploaded agent name or complete contract, in the project whose handle is ``project``."""
+        """Start a run with one agent or a mapping from slot names to uploaded names or contracts.
+
+        For slots, set each model and its arguments on its contract. The run shares any ``secrets`` overrides.
+        """
+        if isinstance(agent, Mapping):
+            check_start_options(concurrency, priority, task_ids, slice_str)
+            if not benchmark.strip():
+                raise ValkyrieRunError("benchmark must not be blank")
+            if not agent or len({slot.casefold() for slot in agent}) != len(agent):
+                raise ValkyrieRunError("Provide at least one slot and use unique slot names ignoring case")
+            if model is not None or agent_release is not None or agent_kwargs or admission_id is not None:
+                raise ValkyrieRunError("Set models, releases and arguments per slot and omit admission_id")
+            return await post_start(
+                self._sdk,
+                SlottedRunRequest(
+                    contract={
+                        slot: normalize_contract(selected, model=None, agent_kwargs=None, secrets=secrets)
+                        for slot, selected in agent.items()
+                    },
+                    benchmark_name=benchmark,
+                    priority=priority,
+                    task_ids=list(task_ids) if task_ids else None,
+                    slice_str=slice_str,
+                    dataset=dataset,
+                    dataset_version=dataset_version,
+                    label=label,
+                    lambda_function=lambda_function,
+                    service_headers=dict(service_headers or {}),
+                    sandbox_provider=provider,
+                    ignore_custom_services=ignore_custom_services,
+                    project=project,
+                    monitoring=monitoring,
+                    **start_concurrency_fields(concurrency),
+                ),
+            )
+
         return await post_start(
             self._sdk,
             self.request(
@@ -640,14 +676,14 @@ def normalize_contract(
     return contract.model_copy(update=updates)
 
 
-def start_exclude(payload: StartBenchmarkRequest) -> set[str]:
+def start_exclude(payload: StartBenchmarkRequest | SlottedRunRequest) -> set[str]:
     exclude = {"environment"}
     if "concurrency" not in payload.model_fields_set:
         exclude.add("concurrency")
     return exclude
 
 
-async def post_start(sdk: ValkyrieClient, payload: StartBenchmarkRequest) -> StartBenchmarkResponse:
+async def post_start(sdk: ValkyrieClient, payload: StartBenchmarkRequest | SlottedRunRequest) -> StartBenchmarkResponse:
     return await sdk.request_model(
         "POST",
         "/start-benchmark",

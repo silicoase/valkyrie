@@ -13459,13 +13459,21 @@
     "/start-benchmark": {
       "post": {
         "summary": "Start Benchmark",
-        "description": "Start a benchmark run from an uploaded agent or a complete contract.",
+        "description": "Start a run with one agent or assign a contract to each named slot in a benchmark service task.",
         "operationId": "start_benchmark",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/StartBenchmarkRequest"
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StartBenchmarkRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SlottedRunRequest"
+                  }
+                ],
+                "title": "Request"
               }
             }
           },
@@ -15126,6 +15134,23 @@
         "properties": {
           "contract": {
             "$ref": "#/components/schemas/AgentContractRequest-Output"
+          },
+          "slot_contracts": {
+            "anyOf": [
+              {
+                "patternProperties": {
+                  "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$": {
+                    "$ref": "#/components/schemas/AgentContractRequest-Output"
+                  }
+                },
+                "type": "object",
+                "minProperties": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot Contracts"
           },
           "agent_attempts": {
             "items": {
@@ -22032,6 +22057,23 @@
           "contract": {
             "$ref": "#/components/schemas/AgentContractRequest-Output"
           },
+          "slot_contracts": {
+            "anyOf": [
+              {
+                "patternProperties": {
+                  "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$": {
+                    "$ref": "#/components/schemas/AgentContractRequest-Output"
+                  }
+                },
+                "type": "object",
+                "minProperties": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slot Contracts"
+          },
           "agent_attempts": {
             "items": {
               "$ref": "#/components/schemas/AgentExecutionAttempt"
@@ -27856,6 +27898,273 @@
           "evaluation_result"
         ],
         "title": "SingleTaskResponse"
+      },
+      "SlottedRunRequest": {
+        "properties": {
+          "benchmark_name": {
+            "type": "string",
+            "title": "Benchmark Name"
+          },
+          "dataset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset"
+          },
+          "custom_benchmark_service": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Benchmark Service"
+          },
+          "ignore_custom_services": {
+            "type": "boolean",
+            "title": "Ignore Custom Services",
+            "default": false
+          },
+          "service_headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Service Headers"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "aws",
+              "local"
+            ],
+            "title": "Environment",
+            "default": "aws"
+          },
+          "properties": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AWSResources"
+              },
+              {
+                "$ref": "#/components/schemas/LocalResources"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Properties"
+          },
+          "contract": {
+            "patternProperties": {
+              "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$": {
+                "$ref": "#/components/schemas/AgentContractRequest-Input"
+              }
+            },
+            "type": "object",
+            "minProperties": 1,
+            "title": "Contract"
+          },
+          "concurrency": {
+            "type": "integer",
+            "title": "Concurrency",
+            "default": 5
+          },
+          "priority": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 4.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Priority"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "task_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Ids"
+          },
+          "slice_str": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Slice Str"
+          },
+          "lambda_function": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lambda Function"
+          },
+          "dataset_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 1024,
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Version"
+          },
+          "admission_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Admission Id"
+          },
+          "dataset_ref": {
+            "anyOf": [
+              {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/HostedDataset"
+                  },
+                  {
+                    "$ref": "#/components/schemas/LocalDataset"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "kind",
+                  "mapping": {
+                    "folder": "#/components/schemas/LocalDataset",
+                    "hosted": "#/components/schemas/HostedDataset"
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Ref"
+          },
+          "sandbox_provider": {
+            "type": "string",
+            "title": "Sandbox Provider",
+            "default": "daytona"
+          },
+          "sandbox_provider_secret_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sandbox Provider Secret Name"
+          },
+          "service_auth_header_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Auth Header Name"
+          },
+          "service_auth_secret_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service Auth Secret Name"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "monitoring": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunMonitoring"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_keys": {
+            "type": "string",
+            "enum": [
+              "vals",
+              "own"
+            ],
+            "title": "Model Keys",
+            "description": "Whose keys the run's model calls use: `vals` for the project's Gateway key, or `own` for the org's saved keys.",
+            "default": "vals"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "benchmark_name",
+          "contract"
+        ],
+        "title": "SlottedRunRequest"
       },
       "StaffAccessResponse": {
         "properties": {

@@ -9,6 +9,7 @@ from valkyrie.sdk.models._validation import (
     StartBenchmarkRequestBase,
     StoredArgumentsBase,
 )
+from valkyrie.sdk.models.agents import AgentAssignments
 from datetime import datetime
 from . import agents, config, datasets as datasets_1, projects
 
@@ -260,6 +261,30 @@ class ShedBenchmarkResponse(ResponseModel):
     task_ids: list[str]
 
 
+class SlottedRunRequest(StartBenchmarkRequestBase):
+    """Run request assigning one agent contract to each named slot in a benchmark service task."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    benchmark_name: str
+    dataset: str | None = None
+    ignore_custom_services: bool = False
+    service_headers: Annotated[dict[str, str], Field(repr=False)] = {}
+    environment: Literal["aws", "local"] = "aws"
+    contract: AgentAssignments
+    concurrency: int = 5
+    priority: Annotated[int | None, Field(ge=0, le=4, strict=True)] = None
+    label: str | None = None
+    task_ids: list[str] | None = None
+    slice_str: str | None = None
+    lambda_function: str | None = None
+    dataset_version: Annotated[str | None, Field(max_length=1024, min_length=1)] = None
+    sandbox_provider: str | None = None
+    project: Annotated[str | None, Field(min_length=1)] = None
+    monitoring: RunMonitoring | None = None
+
+
 class StartBenchmarkResponse(ResponseModel):
     """Response returned after starting a run."""
 
@@ -328,6 +353,7 @@ class AWSBenchmarkArguments(ResponseModel):
     """Stored arguments for an AWS run."""
 
     contract: agents.AgentContractRequest
+    slot_contracts: AgentAssignments | None = None
     agent_attempts: Annotated[list[AgentExecutionAttempt], Field(validate_default=True)] = []
     concurrency: int
     task_ids: list[str] | None = None
@@ -347,6 +373,7 @@ class LocalBenchmarkArguments(ResponseModel):
     """Stored arguments for a local run."""
 
     contract: agents.AgentContractRequest
+    slot_contracts: AgentAssignments | None = None
     agent_attempts: Annotated[list[AgentExecutionAttempt], Field(validate_default=True)] = []
     concurrency: int
     task_ids: list[str] | None = None

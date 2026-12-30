@@ -38,6 +38,10 @@ __all__ = [
     "Parameter",
 ]
 
+AgentAssignments = Annotated[
+    dict[Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")], AgentContractRequest],
+    Field(min_length=1),
+]
 OutputArtifactSpec = str | OutputArtifact
 OutputArtifacts = Annotated[list[OutputArtifactSpec], AfterValidator(normalize_output_artifacts)]
 EgressPolicy = Literal["*"] | list[str]

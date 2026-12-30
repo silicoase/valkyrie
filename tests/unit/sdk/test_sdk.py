@@ -100,6 +100,41 @@ async def test_start_normalizes_agent_and_builds_payload(make_client) -> None:
     assert body["service_headers"] == {"X-Custom": "explicit"}
 
 
+@pytest.mark.description("A slot map accepts both names and contracts and keeps the original contract unchanged.")
+async def test_start_slot_map(make_client: ClientFactory) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/start-benchmark"
+        body = json.loads(request.content)
+        assert body["contract"]["left"]["name"] == "alpha"
+        assert body["contract"]["right"]["model"] == "model-b"
+        assert body["contract"]["right"]["secrets"] == {"KEY": "shared"}
+        assert body["task_ids"] == ["sample"]
+        assert body["concurrency"] == 2
+        return httpx.Response(200, json=load_sdk_fixture("start.json")["response"])
+
+    contract = AgentContractRequest(name="beta", model="model-b")
+    async with make_client(handler) as client:
+        await client.runs.start(
+            {"left": "alpha", "right": contract}, "trade", secrets={"KEY": "shared"}, task_ids=["sample"], concurrency=2
+        )
+
+    assert not contract.secrets
+
+
+@pytest.mark.description("Slot assignments reject empty or ambiguous agent selections before submitting the run.")
+async def test_invalid_slot_map(make_client: ClientFactory) -> None:
+    def unexpected(_: httpx.Request) -> httpx.Response:
+        pytest.fail("Unexpected run")
+
+    async with make_client(unexpected) as client:
+        with pytest.raises(ValkyrieRunError, match="at least one"):
+            await client.runs.start({}, "trade")
+        with pytest.raises(ValkyrieRunError, match="per slot"):
+            await client.runs.start({"left": "alpha"}, "trade", model="one")
+        with pytest.raises(ValkyrieRunError, match="unique"):
+            await client.runs.start({"left": "alpha", "Left": "beta"}, "trade")
+
+
 @pytest.mark.description("`runs.start` sends one request to `/start-benchmark`.")
 async def test_start_uses_the_start_route(make_client) -> None:
     requests: list[httpx.Request] = []

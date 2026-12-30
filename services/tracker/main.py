@@ -4,7 +4,7 @@ import math
 import os
 import tarfile
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
-from contextlib import aclosing, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,9 +35,10 @@ from starlette.requests import ClientDisconnect
 
 from executor_protocol import ExecutorTelemetryContext
 from tracker._lambda import dry_run_lambda, invoke_lambda, is_allowed_lambda_function
-from tracker.agent.contract import get_contract_from_zip_bytes
+from tracker.agent.assignments import SlottedRunRequest
+from tracker.agent.contract import resolve_uploaded_agent
 from tracker.agent.releases import resolve_agent_release
-from tracker.agent.schemas import AgentConfig, validate_agent_name
+from tracker.agent.schemas import validate_agent_name
 from tracker.api.admin import router as admin_router
 from tracker.api.admin_explore import router as admin_explore_router
 from tracker.api.admin_incidents import router as admin_incidents_router
@@ -823,6 +824,7 @@ async def _rollback_failed_start_admission(
     created_copy: StoredObjectCopy | None,
     request: StartBenchmarkRequest,
     object_store: ObjectStore,
+    slot_copies: AsyncExitStack | None = None,
 ) -> None:
     try:
         session.rollback()
@@ -838,6 +840,9 @@ async def _rollback_failed_start_admission(
         benchmark_id=benchmark_id,
         dispatch_id=dispatch_id,
     ):
+        return
+    if slot_copies is not None:
+        await slot_copies.aclose()
         return
     await _delete_uncommitted_agent_copy(
         created_copy=created_copy,
@@ -1056,18 +1061,11 @@ def fetch_aws_runtime_metadata(org: Org = Depends(get_current_org)) -> AWSRuntim
 
 async def _resolve_contract_from_s3(request: StartBenchmarkRequest, object_store: ObjectStore) -> AgentContractRequest:
     try:
-        zip_bytes = await object_store.get_bytes(agent_bundle_key(request.contract.name))
+        return await resolve_uploaded_agent(object_store, request.contract)
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=f"Agent '{request.contract.name}' not found") from error
-    agent_config = AgentConfig(model=request.contract.model, kwargs=dict(request.contract.kwargs))
-    try:
-        resolved = get_contract_from_zip_bytes(request.contract.name, zip_bytes, agent_config)
     except BundlerError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
-    if request.contract.secrets:
-        resolved.secrets = {**resolved.secrets, **request.contract.secrets}
-    resolved.inference_settings_attested = True
-    return resolved
 
 
 def _authorize_lambda_function(function_name: str | None, org: Org) -> None:
@@ -1565,7 +1563,7 @@ async def _verify_dataset_task_ids(
 @app.post(
     "/start-benchmark",
     dependencies=[audited("run.start")],
-    description="Start a benchmark run from an uploaded agent or a complete contract.",
+    description="Start a run with one agent or assign a contract to each named slot in a benchmark service task.",
     responses={
         **_ORG_RUNS_HELD,
         400: {"model": ErrorMessage, "description": "The run request does not meet admission requirements."},
@@ -1574,22 +1572,33 @@ async def _verify_dataset_task_ids(
 )
 async def start_benchmark(
     http_request: Request,
-    request: StartBenchmarkRequest,
+    request: StartBenchmarkRequest | SlottedRunRequest,
     issued_keys: IssuedKeys,
     session: Session = Depends(get_session),
     run_starter: RequestIdentity = Depends(get_current_runner),
 ) -> StartBenchmarkResponse:
-    return await _start_run(http_request, request, issued_keys, session, run_starter, None)
+    async with AsyncExitStack() as rollback:
+        return await _start_run(http_request, request, issued_keys, session, run_starter, None, rollback=rollback)
 
 
 async def _start_run(
     http_request: Request,
-    request: StartBenchmarkRequest,
+    request: StartBenchmarkRequest | SlottedRunRequest,
     issued_keys: list[IssuedRunKey],
     session: Session,
     run_starter: RequestIdentity,
     membership: RunMembership | None,
+    *,
+    rollback: AsyncExitStack | None = None,
 ) -> StartBenchmarkResponse:
+    slots = None
+    if isinstance(request, SlottedRunRequest):
+        if request.dataset_ref is not None:
+            raise HTTPException(status_code=400, detail="Agent slots require a benchmark service")
+        slots = request
+        request = StartBenchmarkRequest.model_validate(
+            {**slots.model_dump(exclude_unset=True, exclude={"contract"}), "contract": {"name": "multi-agent"}}
+        )
     set_run_context(request)
     oracle = request.contract.name == ORACLE_AGENT
     if oracle and request.contract.agent_release is not None:
@@ -1598,16 +1607,17 @@ async def _start_run(
     if request.admission_id is not None:
         if request.contract.agent_release is None:
             raise HTTPException(status_code=400, detail="admission_id requires an exact agent release")
-        admission_run_id = uuid5(run_starter.org.id, str(request.admission_id))
+        exact_run_id = uuid5(run_starter.org.id, str(request.admission_id))
         await database_call(
             lambda: _check_start_admission(
                 BenchmarkRepository(session),
-                admission_run_id,
+                exact_run_id,
                 run_starter.org.id,
                 run_starter.access_key_id or run_starter.user_id,
                 run_starter.email,
             )
         )
+        admission_run_id = exact_run_id
     acceptance_dataset = None
     if run_starter.acceptance_dataset_id is not None:
         if not isinstance(request.dataset_ref, HostedDataset):
@@ -1848,11 +1858,26 @@ async def _start_run(
                 detail="Queue priority requires a sandbox provider configured for admission",
             )
 
-    if request.contract.agent_release is not None:
-        with storage_errors("Retained agent release"):
-            request = request.model_copy(
-                update={"contract": await resolve_agent_release(object_store, request.contract)}
-            )
+    if slots is not None or request.contract.agent_release is not None:
+        if slots is not None:
+            assert rollback is not None
+            admission_run_id = uuid4()
+            try:
+                with storage_errors("Slot agent package"):
+                    request = await slots.prepare_execution(
+                        object_store,
+                        admission_run_id,
+                        options=request,
+                        org_name=run_starter.org.name,
+                        rollback=rollback,
+                    )
+            except (BundlerError, InvalidSandboxConfigurationError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        else:
+            with storage_errors("Retained agent release"):
+                request = request.model_copy(
+                    update={"contract": await resolve_agent_release(object_store, request.contract)}
+                )
         try:
             validate_secret_env_names(request.contract.secrets)
         except ValueError as exc:
@@ -1871,7 +1896,8 @@ async def _start_run(
             )
 
     if (
-        request.contract.agent_release is None
+        slots is None
+        and request.contract.agent_release is None
         and aws_runtime is not None
         and not oracle
         and not await object_store.exists(agent_bundle_key(request.contract.name))
@@ -1881,7 +1907,12 @@ async def _start_run(
             detail=f"Agent '{request.contract.name}' is not in your organization's agent library. Push it first.",
         )
 
-    if request.contract.agent_release is None and not request.contract.install_cmd and not request.contract.run_cmd:
+    if (
+        slots is None
+        and request.contract.agent_release is None
+        and not request.contract.install_cmd
+        and not request.contract.run_cmd
+    ):
         request = request.model_copy(update={"contract": await _resolve_contract_from_s3(request, object_store)})
         try:
             validate_secret_env_names(request.contract.secrets)
@@ -2017,8 +2048,9 @@ async def _start_run(
         benchmark_row.id = admission_run_id
     dispatch_id = uuid4()
     created_agent_copy: StoredObjectCopy | None = None
+    slot_copies = rollback.pop_all() if slots is not None and rollback is not None else None
     try:
-        if request.contract.agent_release is None and not oracle:
+        if slots is None and request.contract.agent_release is None and not oracle:
             created_agent_copy = await copy_agent_to_benchmark(
                 object_store,
                 str(benchmark_row.id),
@@ -2066,6 +2098,7 @@ async def _start_run(
                 benchmark_id=benchmark_row.id,
                 dispatch_id=dispatch_id,
                 created_copy=created_agent_copy,
+                slot_copies=slot_copies,
                 request=request,
                 object_store=object_store,
             )
@@ -3396,6 +3429,10 @@ async def retry_or_resume_benchmark(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     run = assert_org(BenchmarkRepository(session).get(org.id, benchmark_id), org)
+    if run.arguments.slot_contracts is not None and (update_agent or agent_release is not None):
+        raise HTTPException(
+            status_code=400, detail="Retry and resume preserve agent slots. Start a new run to change agents."
+        )
     _authorize_lambda_function(lambda_function or run.arguments.lambda_function, org)
     if run.archived_at is not None:
         raise HTTPException(status_code=409, detail="Restore the archived run before retrying or resuming it")

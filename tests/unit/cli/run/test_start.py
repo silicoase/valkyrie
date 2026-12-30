@@ -71,6 +71,80 @@ def _invoke(*arguments: str, agent: str = "remote-agent", project: tuple[str, ..
     return CliRunner().invoke(start, ["--agent", agent, "--benchmark", "swebench", *project, *arguments])
 
 
+@pytest.mark.description("Two slot assignments start one run with independent models and parameters.")
+@pytest.mark.parametrize("second", ["alpha", "beta"])
+def test_start_slots(tracker: MockTracker, second: str) -> None:
+    tracker.reply("POST", "/start-benchmark", _started(_FIRST_RUN_ID))
+
+    result = CliRunner().invoke(
+        start,
+        [
+            "--benchmark",
+            "trade",
+            "--slot",
+            "proposer",
+            "alpha",
+            "--slot",
+            "responder",
+            second,
+            "--slot-model",
+            "responder",
+            "right",
+            "--slot-model",
+            "proposer",
+            "left",
+            "--slot-kwarg",
+            "proposer",
+            "bid",
+            "3",
+            "--secret",
+            "KEY",
+            "shared",
+            "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {"run_ids": [str(_FIRST_RUN_ID)]}
+
+    (body,) = _start_bodies(tracker)
+    assert "concurrency" not in body
+    assert body["benchmark_name"] == "trade"
+
+    contracts = body["contract"]
+    assert isinstance(contracts, dict)
+    assert contracts["proposer"]["name"] == "alpha"
+    assert contracts["proposer"]["model"] == "left"
+    assert contracts["proposer"]["kwargs"] == {"bid": "3"}
+    assert contracts["responder"]["name"] == second
+    assert contracts["responder"]["model"] == "right"
+    assert contracts["responder"]["kwargs"] == {}
+    assert contracts["responder"]["secrets"] == contracts["proposer"]["secrets"] == {"KEY": "shared"}
+
+
+@pytest.mark.description("Missing or conflicting slot selections fail before the CLI submits a run.")
+@pytest.mark.parametrize(
+    "options",
+    [
+        [],
+        ["--slot-model", "left", "one"],
+        ["--slot", "left", "alpha", "--slot", "LEFT", "beta"],
+        ["--slot", "left", "alpha", "--slot-model", "right", "two"],
+        ["--slot", "left", "alpha", "--slot-kwarg", "right", "bid", "3"],
+        ["--slot", "left", "alpha", "--agent", "beta"],
+        ["--slot", "left", "alpha", "--model", "one"],
+        ["--slot", "left", "alpha", "--count", "2"],
+        ["--slot", "left", "alpha", "--dataset", "trade/sample"],
+        ["--slot", "../left", "alpha"],
+    ],
+)
+def test_invalid_slots(tracker: MockTracker, options: list[str]) -> None:
+    result = CliRunner().invoke(start, ["--benchmark", "trade", *options])
+
+    assert result.exit_code == 2, result.output
+    assert not _start_bodies(tracker)
+
+
 @pytest.mark.description(
     "Tracker resolves the published contract, so the request carries only name, model, kwargs and secrets."
 )

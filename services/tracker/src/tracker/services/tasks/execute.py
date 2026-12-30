@@ -43,6 +43,7 @@ from benchmark_service.sandbox.egress import resolve_allowed_addresses
 from benchmark_service.schemas import BenchmarkEgressPlan, EgressPolicy
 from daytona.v0 import SandboxState as DaytonaSandboxState
 
+from tracker.agent.assignments import SlottedRunRequest, shared_gateway_contract
 from tracker.runtime.lifecycle import finish_cleanup
 from tracker.runtime.logs import task_log_stream_name
 from tracker.runtime.secrets import resolve_secrets
@@ -167,8 +168,10 @@ from tracker.sandbox import (
     create_sandbox,
     gateway_env_name,
     install_agent_dependencies,
+    prepare_agent_slots,
     rejection_source,
     run_agent,
+    run_agent_slots,
     runtime_sandbox,
     sandbox_resolves,
     upload_agent_artifacts,
@@ -254,6 +257,35 @@ def _validate_strict_egress(
             validate_proxy_entries(policy, policy)
 
 
+def _gateway_contract(
+    selection: AgentContractRequest | dict[str, AgentContractRequest], org_name: str
+) -> AgentContractRequest | None:
+    agents = list(selection.values()) if isinstance(selection, dict) else [selection]
+    for agent in agents:
+        validate_gateway_model(
+            requested_model=agent.model,
+            attested_model=agent.model if agent.inference_settings_attested else None,
+            org_name=org_name,
+            is_oracle=agent.name == ORACLE_AGENT,
+        )
+    if not isinstance(selection, dict):
+        return selection
+    return shared_gateway_contract(agents, org_name)
+
+
+def _shared_run_egress(
+    policy: EgressPolicy | None, agents: list[AgentContractRequest], *, default_allow_all: bool
+) -> EgressPolicy | None:
+    first = combine_run_egress_policies(policy, agents[0].egress_allowlist, default_allow_all=default_allow_all)
+    for agent in agents[1:]:
+        other = combine_run_egress_policies(policy, agent.egress_allowlist, default_allow_all=default_allow_all)
+        if isinstance(first, list) and isinstance(other, list) and set(first) == set(other):
+            continue
+        if first != other:
+            raise InvalidSandboxConfigurationError("Agent slots sharing a sandbox require the same run egress policy")
+    return first
+
+
 @asynccontextmanager
 async def _child_egress_grants(
     proxy: EgressProxy,
@@ -264,14 +296,9 @@ async def _child_egress_grants(
     task_id: str,
     identity: dict[str, str],
     org_name: str,
-    contract: AgentContractRequest,
+    contract: AgentContractRequest | dict[str, AgentContractRequest],
 ) -> AsyncGenerator[dict[str, ChildEgress]]:
-    validate_gateway_model(
-        requested_model=contract.model,
-        attested_model=contract.model if contract.inference_settings_attested else None,
-        org_name=org_name,
-        is_oracle=contract.name == ORACLE_AGENT,
-    )
+    _gateway_contract(contract, org_name)
     async with AsyncExitStack() as stack:
         grants: dict[str, ChildEgress] = {}
         for name, profile in children.items():
@@ -770,7 +797,7 @@ async def _persist_generation_accounting_summary(
 
 async def process_task(
     task_row: TaskState,
-    start_benchmark_request: StartBenchmarkRequest,
+    start_benchmark_request: StartBenchmarkRequest | SlottedRunRequest,
     benchmark_service: TaskService,
     benchmark_id: UUID,
     task_id: str,
@@ -792,7 +819,9 @@ async def process_task(
         benchmark_id=str(benchmark_id),
         task_id=task_id,
         benchmark_name=start_benchmark_request.benchmark_name,
-        agent_name=start_benchmark_request.contract.name,
+        agent_name="multi-agent"
+        if isinstance(start_benchmark_request, SlottedRunRequest)
+        else start_benchmark_request.contract.name,
     ):
         pass
 
@@ -904,7 +933,7 @@ async def _acquire_queue_preparation(stack: AsyncExitStack, context: SandboxQueu
 
 async def _process_task_attempt(
     task_row: TaskState,
-    start_benchmark_request: StartBenchmarkRequest,
+    start_benchmark_request: StartBenchmarkRequest | SlottedRunRequest,
     benchmark_service: TaskService,
     benchmark_id: UUID,
     task_id: str,
@@ -1083,12 +1112,13 @@ async def _process_task_attempt(
         MODAL_ATTEMPT_TAG: attempt_id,
         "Task": task_row.task_id,
     }
-    attested_model = (
-        start_benchmark_request.contract.model if start_benchmark_request.contract.inference_settings_attested else None
-    )
+    selection = start_benchmark_request.task_contract
+    single = None if isinstance(selection, dict) else selection
+    agents = list(selection.values()) if isinstance(selection, dict) else [selection]
+    secret_refs = agents[0].secrets
 
     gateway_reference = selected_project_gateway_reference(
-        start_benchmark_request.contract.secrets,
+        secret_refs,
         org,
         benchmark_row.selected_project_gateway_secret_ref,
         start_benchmark_request.benchmark_name,
@@ -1112,9 +1142,8 @@ async def _process_task_attempt(
             yield None
             return
         if secrets is None:
-            references = start_benchmark_request.contract.secrets
             secrets = await resolve_secrets(
-                {name: references[name] for name in (MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY)},
+                {name: secret_refs[name] for name in (MODEL_GATEWAY_URL, MODEL_GATEWAY_API_KEY)},
                 runtime.secrets,
             )
         passthrough = False
@@ -1161,9 +1190,7 @@ async def _process_task_attempt(
             yield {}
             return
         assert task_row.credited_wall_deadline_at is not None
-        secrets = (
-            await resolve_secrets(start_benchmark_request.contract.secrets, runtime.secrets) if egress.children else {}
-        )
+        secrets = await resolve_secrets(secret_refs, runtime.secrets) if egress.children else {}
         attempt = RunAttempt(
             benchmark_id,
             task_row.id,
@@ -1184,7 +1211,7 @@ async def _process_task_attempt(
                         task_id=task_row.task_id,
                         identity=identity,
                         org_name=org.name,
-                        contract=start_benchmark_request.contract,
+                        contract=selection,
                     )
                 )
             if isinstance(evaluation, list) and evaluation:
@@ -1583,12 +1610,8 @@ async def _process_task_attempt(
                 control.untrack(task_row.id)
 
     try:
-        validate_gateway_model(
-            requested_model=start_benchmark_request.contract.model,
-            attested_model=attested_model,
-            org_name=org.name,
-            is_oracle=start_benchmark_request.contract.name == ORACLE_AGENT,
-        )
+        gateway_agent = _gateway_contract(selection, org.name)
+        attested_model = gateway_agent.model if gateway_agent and gateway_agent.inference_settings_attested else None
         evaluation_resume_state = task_row.eval_resume_state
         resuming_evaluation = task_row.status == TaskStatus.EVALUATING and evaluation_resume_state is not None
         if resuming_evaluation:
@@ -1682,19 +1705,22 @@ async def _process_task_attempt(
             raise InvalidSandboxConfigurationError(
                 "Local Docker execution can't create a sandbox from a snapshot; use an image or a Dockerfile"
             )
-        run_egress_policy = combine_run_egress_policies(
-            task_data.egress.run,
-            start_benchmark_request.contract.egress_allowlist,
-            default_allow_all=isinstance(task_data, TaskFolderResponse),
+        plan = GenerationPlan.from_task(task_data, contract=selection)
+        if plan.agents and (not isinstance(task_data.source, ComposeSource) or plan.staged or plan.episode is not None):
+            raise InvalidSandboxConfigurationError("Agent slots require direct execution in a Compose environment")
+        run_egress_policy = _shared_run_egress(
+            task_data.egress.run, agents, default_allow_all=isinstance(task_data, TaskFolderResponse)
         )
         setup_egress = task_data.egress.setup_task
         evaluation_egress = task_data.egress.evaluation
         folder = task_data if isinstance(task_data, TaskFolderResponse) else None
         steps = folder.steps if folder is not None else []
+        if plan.agents and steps:
+            raise InvalidSandboxConfigurationError("Agent slots require a single task step")
         if unrestricted_docker and any(
             policy is not None and policy != "*"
             for policy in (
-                start_benchmark_request.contract.install_egress,
+                *(agent.install_egress for agent in agents),
                 setup_egress,
                 run_egress_policy,
                 evaluation_egress,
@@ -1737,8 +1763,6 @@ async def _process_task_attempt(
         if sandbox_provider is None:
             sandbox_provider = benchmark_service.get_sandbox_provider(sandbox_provider_config)
 
-        plan = GenerationPlan.from_task(task_data)
-
         attempt_id = task_attempt_id(task_row.id, attempt_started_at)
 
         egress_context = {
@@ -1757,7 +1781,7 @@ async def _process_task_attempt(
             return {task_id: None}
 
         async with enforce_wall_deadline(task_row.credited_wall_deadline_at):
-            resolved_secrets = await resolve_secrets(start_benchmark_request.contract.secrets, runtime.secrets)
+            resolved_secrets = await resolve_secrets(secret_refs, runtime.secrets)
 
         deadline_controller: ExternalServiceDeadlineController
         sandbox_gateway_url: str | None = None
@@ -1771,7 +1795,7 @@ async def _process_task_attempt(
             "RUN_ID": str(benchmark_id),
             "TASK_ID": task_row.task_id,
             "ATTEMPT_ID": attempt_id,
-            **_attested_inference_settings(start_benchmark_request.contract),
+            **(_attested_inference_settings(single) if single is not None else {}),
             "IDENTITY": json.dumps(identity),
             "DAYTONA_SANDBOX_OTEL_EXTRA_LABELS": (
                 f"benchmark_id={benchmark_id},task_id={task_row.task_id},environment={ENVIRONMENT}"
@@ -1807,7 +1831,6 @@ async def _process_task_attempt(
             sandbox_name = (
                 task_row.task_id if queue_context is None else queued_sandbox_name(task_row.id, attempt_started_at)
             )
-            contract = start_benchmark_request.contract
             wall_deadline_at = await ensure_wall_deadline()
             async with AsyncExitStack() as key_stack, enforce_wall_deadline(wall_deadline_at) as wall_timeout:
                 token_rotation = GatewayTokenRotation()
@@ -1817,20 +1840,24 @@ async def _process_task_attempt(
                         run_id=str(benchmark_id),
                         task_id=task_row.task_id,
                         attempt_id=attempt_id,
-                        requested_model=contract.model,
+                        requested_model=gateway_agent.model if gateway_agent else None,
                         attested_model=attested_model,
-                        companion_models=contract.kwargs.get("companion_models"),
+                        companion_models=gateway_agent.kwargs.get("companion_models") if gateway_agent else None,
                         identity=identity,
                         org_name=org.name,
                         egress=stage_policy(run_egress_policy, "gateway"),
-                        allow_provider_tools=contract.allow_provider_tools,
+                        allow_provider_tools=gateway_agent.allow_provider_tools if gateway_agent else False,
                         rotation=token_rotation,
-                        is_oracle=contract.name == ORACLE_AGENT,
+                        is_oracle=single is not None and single.name == ORACLE_AGENT,
                     )
                 )
-                deadline_controller = await _create_generation_deadline_controller(
-                    contract, plan, resolved_secrets, scoped_env_vars
+                deadline_controller = (
+                    await _create_generation_deadline_controller(gateway_agent, plan, resolved_secrets, scoped_env_vars)
+                    if gateway_agent is not None
+                    else ExternalServiceDeadlineController(base_allowance_seconds=plan.allowance_seconds)
                 )
+                if plan.agents and deadline_controller.snapshot is not None:
+                    raise InvalidSandboxConfigurationError("Agent slots do not support external service time credits")
                 sandbox_gateway_url = scoped_gateway_url(
                     scoped_env_vars, attested_model=attested_model, org_name=org.name
                 )
@@ -1843,14 +1870,14 @@ async def _process_task_attempt(
                 agent_env = {**sandbox_environment.env_vars, **sandbox_environment.secrets}
                 redact_error = create_agent_error_redactor(
                     [
-                        *(scoped_env_vars[name] for name in contract.secrets if name in scoped_env_vars),
-                        *(resolved_secrets[name] for name in contract.secrets if name in resolved_secrets),
+                        *(scoped_env_vars[name] for name in secret_refs if name in scoped_env_vars),
+                        *(resolved_secrets[name] for name in secret_refs if name in resolved_secrets),
                         *task_secret_values,
                     ]
                 )
                 secret_env_names = (
                     (
-                        *(name for name in contract.secrets if name in sandbox_environment.env_vars),
+                        *(name for name in secret_refs if name in sandbox_environment.env_vars),
                         *sandbox_environment.secrets,
                     )
                     if sandbox_environment.secrets
@@ -1865,7 +1892,8 @@ async def _process_task_attempt(
                     provider=sandbox_provider,
                     sandbox_name=sandbox_name,
                     source=task_data.source,
-                    requires_nested_docker=(
+                    requires_nested_docker=bool(plan.agents)
+                    or (
                         folder is not None
                         and folder.compose is not None
                         and isinstance(task_data.source, ComposeSource)
@@ -1951,12 +1979,12 @@ async def _process_task_attempt(
                 task_data = folder = await benchmark_service.use_image_workdir(
                     task_row.task_id, sandbox.id, sandbox_provider_config
                 )
-            if start_benchmark_request.contract.final_output is not None:
+            if single is not None and single.final_output is not None:
                 descriptor = ActiveNativeOutput(
                     attempt_started_at=attempt_started_at,
                     sandbox_id=sandbox.id,
                     runtime_source=task_data.source,
-                    output_path=str(PurePosixPath(task_data.cwd) / start_benchmark_request.contract.final_output),
+                    output_path=str(PurePosixPath(task_data.cwd) / single.final_output),
                 )
                 output_request = NativeOutputRequest(ref=control.ref, attempt=task_row.ref, descriptor=descriptor)
                 try:
@@ -1982,16 +2010,11 @@ async def _process_task_attempt(
                     if not await commit_task_status_transition(task_row, control, TaskStatus.IN_PROGRESS):
                         return {task_id: None}
 
-                oracle = start_benchmark_request.contract.name == ORACLE_AGENT
-                if not oracle:
-                    await upload_agent_artifacts(
-                        sandbox,
-                        start_benchmark_request.contract,
-                        str(benchmark_id),
-                        object_store,
-                    )
+                oracle = single is not None and single.name == ORACLE_AGENT
+                if single is not None and not oracle:
+                    await upload_agent_artifacts(sandbox, single, str(benchmark_id), object_store)
 
-                agent_sandbox = runtime_sandbox(sandbox, task_data.source)
+                agent_sandbox = runtime_sandbox(sandbox, task_data.source) if single is not None else sandbox
 
                 def run_attempt() -> RunAttempt:
                     assert task_row.credited_wall_deadline_at is not None
@@ -2015,16 +2038,16 @@ async def _process_task_attempt(
                         await apply_egress_policy(sandbox, policy)
                     yield child_egress
 
-                async def install_agent() -> None:
+                async def install_agent(target: Sandbox, contract: AgentContractRequest) -> None:
                     if oracle:
                         return
-                    install_policy = stage_policy(start_benchmark_request.contract.install_egress, "install")
+                    install_policy = stage_policy(contract.install_egress, "install")
                     async with AsyncExitStack() as install_stack:
                         install_access = RunStageAccess()
                         if egress_proxy is not None:
                             install_access = await install_stack.enter_async_context(
                                 stage_egress.run_stage(
-                                    agent_sandbox,
+                                    target,
                                     install_policy,
                                     run_attempt(),
                                     local_hosts=task_data.egress.sandbox_local_hosts,
@@ -2032,7 +2055,7 @@ async def _process_task_attempt(
                                 )
                             )
                         elif not unrestricted_docker:
-                            await apply_egress_policy(agent_sandbox, install_policy)
+                            await apply_egress_policy(target, install_policy)
                         install_redactor = create_agent_error_redactor(install_access.secrets)
 
                         def redact_install_error(content: str) -> str:
@@ -2041,14 +2064,16 @@ async def _process_task_attempt(
 
                         try:
                             await install_agent_dependencies(
-                                agent_sandbox,
-                                start_benchmark_request.contract,
+                                target,
+                                contract,
                                 log_output,
                                 dependency_setup_recovery.mode,
                                 log_line=task_logs.write_line,
                                 redact_error=redact_install_error,
                                 secret_env_names=secret_env_names,
-                                extra_env=install_access.env_vars,
+                                extra_env={**install_access.env_vars, **_attested_inference_settings(contract)}
+                                if plan.agents
+                                else install_access.env_vars,
                             )
                         except DependencySetupExhaustedError:
                             if dependency_setup_recovery.mode is DependencySetupMode.FINAL_FRESH_SANDBOX:
@@ -2059,8 +2084,8 @@ async def _process_task_attempt(
                 install_after_setup = (
                     isinstance(task_data.source, ComposeSource) or task_data.agent_install_order == "after_setup"
                 )
-                if not install_after_setup:
-                    await install_agent()
+                if single is not None and not install_after_setup:
+                    await install_agent(agent_sandbox, single)
 
                 if egress_proxy is not None:
                     child_egress.update(
@@ -2073,7 +2098,7 @@ async def _process_task_attempt(
                                 task_id=task_row.task_id,
                                 identity=identity,
                                 org_name=org.name,
-                                contract=start_benchmark_request.contract,
+                                contract=selection,
                             )
                         )
                     )
@@ -2122,13 +2147,19 @@ async def _process_task_attempt(
                     )
                 recovery_attempt.mark_replacement_ready()
 
-                if install_after_setup:
-                    await install_agent()
+                if single is None:
+                    slot_targets = await prepare_agent_slots(
+                        sandbox, task_data.source, plan, str(benchmark_id), object_store, install=install_agent
+                    )
+                else:
+                    slot_targets = None
+                    if install_after_setup:
+                        await install_agent(agent_sandbox, single)
 
                 task_logs.buffer_logs(force_flush=True)
 
                 agent_output_s3_key = None
-                if plan.episode is not None or start_benchmark_request.contract.final_output:
+                if plan.episode is not None or (single is not None and single.final_output):
                     agent_output_s3_key = task_artifact_key(str(benchmark_id), task_id, AGENT_OUTPUT)
 
                 async def run_generation(
@@ -2232,41 +2263,66 @@ async def _process_task_attempt(
                             ),
                             record=record_checkpoint,
                         ):
-                            generation_exit, agent_run_time = await run_agent(
-                                agent_sandbox,
-                                start_benchmark_request.contract,
-                                task_data.problem_path,
-                                task_id,
-                                log_output,
-                                task_data.cwd,
-                                object_store=object_store,
-                                agent_output_s3_key=output_key,
-                                plan=run_plan,
-                                benchmark_id=str(benchmark_id),
-                                execution_is_current=execution_is_current,
-                                deadline_controller=run_controller,
-                                generation_gateway_url=generation_gateway_url,
-                                extra_env={**run_access.env_vars, **solution_env},
-                                log_line=task_logs.write_line,
-                                on_external_service_finalized=on_finalized,
-                                redact_error=redact_error,
-                                secret_env_names=secret_env_names,
-                                user=run_user,
-                                artifact_folder=output_folder,
-                                mcp_servers=task_data.mcp_servers,
-                                skills_dir=task_data.skills_dir,
-                                task_dir=task_data.task_dir,
-                                on_search_costs=lambda charges: save_search_costs(charges, step_name),
-                                safe_python_path=folder is None,
-                                on_output_archived=lambda archive_key: runtime.request_trajectory_conversion(
-                                    archive_key,
-                                    start_benchmark_request.contract.name,
-                                    start_benchmark_request.contract.model,
+                            if slot_targets is not None:
+                                agent_run_time = await run_agent_slots(
+                                    slot_targets,
+                                    task_data,
+                                    run_plan,
                                     task_id,
-                                    attempt_id,
-                                ),
-                            )
-                            exit_reason = exit_reason or generation_exit
+                                    str(benchmark_id),
+                                    object_store,
+                                    log_output=lambda slot, content: task_logs.write_line(f"[{slot}] {content}"),
+                                    execution_is_current=execution_is_current,
+                                    extra_env={
+                                        slot: {**run_access.env_vars, **_attested_inference_settings(agent)}
+                                        for slot, agent in run_plan.agents.items()
+                                    },
+                                    redact_error=redact_error,
+                                    secret_env_names=secret_env_names,
+                                    user=run_user,
+                                    safe_python_path=folder is None,
+                                )
+                                await on_finalized(
+                                    replace(run_controller.summary(), generation_elapsed_seconds=agent_run_time)
+                                )
+                                generation_exit = None
+                            else:
+                                assert single is not None
+                                generation_exit, agent_run_time = await run_agent(
+                                    agent_sandbox,
+                                    single,
+                                    task_data.problem_path,
+                                    task_id,
+                                    log_output,
+                                    task_data.cwd,
+                                    object_store=object_store,
+                                    agent_output_s3_key=output_key,
+                                    plan=run_plan,
+                                    benchmark_id=str(benchmark_id),
+                                    execution_is_current=execution_is_current,
+                                    deadline_controller=run_controller,
+                                    generation_gateway_url=generation_gateway_url,
+                                    extra_env={**run_access.env_vars, **solution_env},
+                                    log_line=task_logs.write_line,
+                                    on_external_service_finalized=on_finalized,
+                                    redact_error=redact_error,
+                                    secret_env_names=secret_env_names,
+                                    user=run_user,
+                                    artifact_folder=output_folder,
+                                    mcp_servers=task_data.mcp_servers,
+                                    skills_dir=task_data.skills_dir,
+                                    task_dir=task_data.task_dir,
+                                    on_search_costs=lambda charges: save_search_costs(charges, step_name),
+                                    safe_python_path=folder is None,
+                                    on_output_archived=lambda archive_key: runtime.request_trajectory_conversion(
+                                        archive_key,
+                                        single.name,
+                                        single.model,
+                                        task_id,
+                                        attempt_id,
+                                    ),
+                                )
+                                exit_reason = exit_reason or generation_exit
                     except AgentRunFailedError as agent_error:
                         gateway_url = generation_gateway_url or resolved_secrets.get(MODEL_GATEWAY_URL)
                         gateway_host = urlsplit(gateway_url).hostname if gateway_url else None
@@ -2326,6 +2382,7 @@ async def _process_task_attempt(
 
                 evaluation_result: Any
                 if isinstance(benchmark_service, DatasetTaskService) and folder is not None and folder.steps:
+                    assert single is not None
 
                     def step_output_key(step: StepPlan) -> str | None:
                         if agent_output_s3_key is None:
@@ -2342,7 +2399,7 @@ async def _process_task_attempt(
                             step_controller,
                             combine_run_egress_policies(
                                 step.egress_run,
-                                start_benchmark_request.contract.egress_allowlist,
+                                single.egress_allowlist,
                                 default_allow_all=True,
                             ),
                             step.agent_user,
@@ -2420,9 +2477,7 @@ async def _process_task_attempt(
                             "sandbox_name": sandbox.name,
                         },
                     )
-                    logger.info(
-                        "Evaluating agent %s in sandbox %s", start_benchmark_request.contract.name, sandbox.name
-                    )
+                    logger.info("Evaluating task %s in sandbox %s", task_row.task_id, sandbox.name)
                     evaluation_child_egress = await sandbox_stack.enter_async_context(
                         stage_child_egress("evaluation", stage_policy(evaluation_egress, "evaluation"))
                     )

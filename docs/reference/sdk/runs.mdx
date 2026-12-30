@@ -127,11 +127,13 @@ For examples, see the [Python SDK guide](/sdk/runs).
 
 ## `client.runs.start` {#start}
 
-Start a run from an uploaded agent name or complete contract, in the project whose handle is ``project``.
+Start a run with one agent or a mapping from slot names to uploaded names or contracts.
+
+For slots, set each model and its arguments on its contract. The run shares any ``secrets`` overrides.
 
 ```python Signature
 async def start(
-    agent: str | AgentContractRequest,
+    agent: str | AgentContractRequest | Mapping[str, str | AgentContractRequest],
     benchmark: str,
     *,
     model: str | None = None,
@@ -158,7 +160,7 @@ async def start(
 **Parameters**
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"agent"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · str | <a href="/reference/sdk/models/agents#agent-contract-request"><code>AgentContractRequest</code></a></span></div>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"agent"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · str | <a href="/reference/sdk/models/agents#agent-contract-request"><code>AgentContractRequest</code></a> | Mapping[str, str | <a href="/reference/sdk/models/agents#agent-contract-request"><code>AgentContractRequest</code></a>]</span></div>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

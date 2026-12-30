@@ -20,7 +20,9 @@ import httpx
 import pytest
 import tracker.services.gateway.tokens as gateway_tokens
 from benchmark_service import (
+    ComposeSource,
     CreditedGeneration,
+    ImageSource,
     DaytonaProviderConfig,
     MCPServer,
     SandboxCreateRequest,
@@ -45,6 +47,7 @@ from tests.unit.services.task_execution_support import (
     run_process_task,
 )
 from tests.unit.services.task_execution_support import install_gateway as _install_gateway
+from tracker.agent.assignments import SlottedRunRequest
 from tracker.auth.identity import RequestIdentity
 from tracker.runtime.services import RuntimeServices
 from tracker.runtime.logs import TaskLogLine
@@ -411,6 +414,49 @@ class TestQueuedTaskSource:
 
 @pytest.mark.description("Tracker-owned environment variables passed to agent tasks.")
 class TestProcessTaskEnvironment:
+    @pytest.mark.description("Conflicting slot permissions fail the task before a shared sandbox can expose them.")
+    @pytest.mark.parametrize(
+        ("field", "message"),
+        [
+            ("secrets", "same secret references"),
+            ("egress", "same run egress policy"),
+            ("gateway", "same gateway settings"),
+        ],
+    )
+    async def test_incompatible_slots(
+        self,
+        contract: AgentContractRequest,
+        control_postgres_session: Session,
+        bound_controls: Callable[..., dict[str, object]],
+        monkeypatch: pytest.MonkeyPatch,
+        runtime_services: RuntimeServices,
+        field: str,
+        message: str,
+    ) -> None:
+        _, row, run_id, control = create_task_environment(contract, control_postgres_session, bound_controls)
+        first, second = contract.model_copy(deep=True), contract.model_copy(deep=True)
+        if field == "secrets":
+            second.secrets = {"PRIVATE_KEY": "second"}
+        elif field == "egress":
+            second.egress_allowlist = ["second.example"]
+        else:
+            first.secrets = second.secrets = {"MODEL_GATEWAY_API_KEY": "shared"}
+            first.model, second.model = "a", "b"
+        request = SlottedRunRequest(benchmark_name="swebench", contract={"first": first, "second": second})
+        task = make_retrieve_task_response()
+        task.agent_slots = list(request.contract)
+        task.source = ComposeSource(outer=ImageSource(image="docker:dind"))
+        monkeypatch.setattr(BenchmarkServiceClient, "retrieve_task", AsyncMock(return_value=task))
+        create = Mock()
+        monkeypatch.setattr(utils_module, "create_sandbox", create)
+
+        result = await run_process_task(request, row, run_id, runtime_services, control)
+
+        assert result == {row.task_id: None}
+        failure = control_postgres_session.exec(select(ErrorResult).where(ErrorResult.task == row.id)).one()
+        assert message in failure.error_message
+        create.assert_not_called()
+
     @pytest.mark.description(
         "Passkey runs reject requested unattested models and scope only attested model credentials."
     )

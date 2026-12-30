@@ -33,6 +33,22 @@ run_id = run.benchmark_id
 [`valkyrie run start`](/runs/start), including `task_ids`, `slice_str`, `provider`, and
 `priority`.
 
+## Assign agents to slots
+
+For a [benchmark service task with slots](/runs/start#assign-agents-to-slots), pass a mapping from each slot to an uploaded agent name or an `AgentContractRequest`. Set each participant's model and parameters on its contract.
+
+```python
+from valkyrie.sdk import AgentContractRequest
+
+run = await client.runs.start(
+    agent={
+        "proposer": AgentContractRequest(name="negotiator", kwargs={"bid": "3"}),
+        "responder": "reviewer",
+    },
+    benchmark="ultimatum",
+)
+```
+
 ## Follow a run
 
 ```python

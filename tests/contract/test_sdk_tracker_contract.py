@@ -11,6 +11,7 @@ import pytest
 from benchmark_service.schemas import VerifyTaskIdsResponse
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from services.tracker.main import app
+from tracker.agent.assignments import SlottedRunRequest
 from tracker.agent.schemas import AgentContract, Parameter
 from tracker.api.costs import CostsByProjectResponse, ProjectCostRow, ProjectRun, WindowBound
 from tracker.api.filter_options import FilterOptionsResponse
@@ -187,6 +188,7 @@ from valkyrie.sdk.models import (
     SchedulerWaitingEntryResponse as SDKSchedulerWaitingEntryResponse,
     SingleBenchmarkResponse as SDKSingleBenchmarkResponse,
     SingleTaskResponse as SDKSingleTaskResponse,
+    SlottedRunRequest as SDKSlottedRunRequest,
     StartBenchmarkRequest as SDKStartBenchmarkRequest,
     StartBenchmarkResponse as SDKStartBenchmarkResponse,
     ShedBenchmarkRequest as SDKShedBenchmarkRequest,
@@ -439,6 +441,7 @@ MODEL_PAIRS = (
     (Parameter, SDKParameter),
     (LogEventResponse, SDKLogEvent),
     (StartBenchmarkRequest, SDKStartBenchmarkRequest),
+    (SlottedRunRequest, SDKSlottedRunRequest),
     (BenchmarkDetails, SDKBenchmarkDetails),
     (StartBenchmarkResponse, SDKStartBenchmarkResponse),
     (FetchBenchmarkResponse, SDKFetchBenchmarkResponse),
@@ -636,6 +639,16 @@ TRACKER_ONLY_FIELDS: dict[type[BaseModel], set[str]] = {
         "service_auth_header_name",
         "service_auth_secret_name",
     },
+    SlottedRunRequest: {
+        "model_keys",
+        "properties",
+        "custom_benchmark_service",
+        "sandbox_provider_secret_name",
+        "service_auth_header_name",
+        "service_auth_secret_name",
+        "admission_id",
+        "dataset_ref",
+    },
     FetchBenchmarkTasksRequest: {"custom_benchmark_service"},
     FetchBenchmarksRequest: {"q", "archived"},
     BenchmarkTableRow: {"archived_at"},
@@ -654,10 +667,11 @@ TRACKER_ONLY_NESTED_FIELDS: dict[type[BaseModel], dict[str, Any]] = {
 SDK_OPTIONAL_FIELDS: dict[type[BaseModel], set[str]] = {
     DatasetResponse: {"id"},
     StartBenchmarkRequest: {"sandbox_provider"},
+    SlottedRunRequest: {"sandbox_provider"},
 }
 
 SDK_OMITTED_EMPTY_FIELDS: dict[type[BaseModel], dict[str, set[str]]] = {
-    FinalViewResponse: {"benchmark_arguments": {"agent_attempts"}},
+    FinalViewResponse: {"benchmark_arguments": {"agent_attempts", "slot_contracts"}},
 }
 
 
@@ -893,9 +907,10 @@ def test_tracker_routes_match_the_sdk_http_contract() -> None:
         assert actual_parameters == expected_parameters
 
     start = schema["paths"]["/start-benchmark"]["post"]
-    assert start["requestBody"]["content"]["application/json"]["schema"] == {
-        "$ref": "#/components/schemas/StartBenchmarkRequest"
-    }
+    assert start["requestBody"]["content"]["application/json"]["schema"]["anyOf"] == [
+        {"$ref": "#/components/schemas/StartBenchmarkRequest"},
+        {"$ref": "#/components/schemas/SlottedRunRequest"},
+    ]
     for path, model in (
         ("/analyze-benchmark/{benchmark_id}", "AnalyzeBenchmarkRequest"),
         ("/benchmark-services", "BenchmarkServicesRequest"),

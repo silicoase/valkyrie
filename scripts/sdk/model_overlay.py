@@ -19,6 +19,29 @@ REQUEST = "pydantic.BaseModel"
 DATETIME: dict[str, Any] = {"format": "date-time", "x-python-type": "valkyrie.sdk.models._base.UTCDateTime"}
 FINITE_NON_NEGATIVE: dict[str, Any] = {"minimum": 0, "x-python-type": "pydantic.FiniteFloat"}
 
+AGENT_ASSIGNMENTS = {"type": "object", "x-python-type": "valkyrie.sdk.models.agents.AgentAssignments"}
+START_REQUEST: ModelOverlay = {
+    "module": "runs",
+    "doc": "Wire payload used to start a benchmark run.",
+    "config": {"extra": "'forbid'"},
+    "fields": {
+        "priority": {"x-strict": True},
+        "service_headers": {"x-repr": False, "default": {}},
+        "environment": {"x-enum-field-as-literal": True},
+        "sandbox_provider": {"replace": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}},
+        "dataset_ref": {"x-discriminator": "kind"},
+    },
+    "base": "valkyrie.sdk.models._validation.StartBenchmarkRequestBase",
+    "drop": (
+        "model_keys",
+        "properties",
+        "custom_benchmark_service",
+        "sandbox_provider_secret_name",
+        "service_auth_header_name",
+        "service_auth_secret_name",
+    ),
+}
+
 MODELS: dict[str, ModelOverlay] = {
     "BudgetGatewayPolicy": {"module": "budget"},
     "BudgetPolicySettings": {"module": "budget"},
@@ -336,7 +359,10 @@ MODELS: dict[str, ModelOverlay] = {
     "AWSBenchmarkArguments": {
         "module": "runs",
         "doc": "Stored arguments for an AWS run.",
-        "fields": {"agent_attempts": {"default": []}},
+        "fields": {
+            "agent_attempts": {"default": []},
+            "slot_contracts": {"replace": {"anyOf": [AGENT_ASSIGNMENTS, {"type": "null"}], "default": None}},
+        },
         "drop": ("model_keys",),
     },
     "AnalyzeBenchmarkRequest": {
@@ -382,7 +408,10 @@ MODELS: dict[str, ModelOverlay] = {
     "LocalBenchmarkArguments": {
         "module": "runs",
         "doc": "Stored arguments for a local run.",
-        "fields": {"agent_attempts": {"default": []}},
+        "fields": {
+            "agent_attempts": {"default": []},
+            "slot_contracts": {"replace": {"anyOf": [AGENT_ASSIGNMENTS, {"type": "null"}], "default": None}},
+        },
         "drop": ("model_keys",),
     },
     "Order": {"module": "runs", "doc": "Sort order for run listings."},
@@ -431,26 +460,15 @@ MODELS: dict[str, ModelOverlay] = {
         "module": "runs",
         "doc": "The new limit and the newest tasks stopped (or, on a dry run, selected) to get under it.",
     },
-    "StartBenchmarkRequest": {
-        "module": "runs",
-        "doc": "Wire payload used to start a benchmark run.",
-        "config": {"extra": "'forbid'"},
+    "StartBenchmarkRequest": START_REQUEST,
+    "SlottedRunRequest": {
+        **START_REQUEST,
+        "drop": (*START_REQUEST.get("drop", ()), "admission_id", "dataset_ref"),
         "fields": {
-            "priority": {"x-strict": True},
-            "service_headers": {"x-repr": False, "default": {}},
-            "environment": {"x-enum-field-as-literal": True},
-            "sandbox_provider": {"replace": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}},
-            "dataset_ref": {"x-discriminator": "kind"},
+            **{k: v for k, v in START_REQUEST.get("fields", {}).items() if k != "dataset_ref"},
+            "contract": {"replace": AGENT_ASSIGNMENTS},
         },
-        "base": "valkyrie.sdk.models._validation.StartBenchmarkRequestBase",
-        "drop": (
-            "model_keys",
-            "properties",
-            "custom_benchmark_service",
-            "sandbox_provider_secret_name",
-            "service_auth_header_name",
-            "service_auth_secret_name",
-        ),
+        "doc": "Run request assigning one agent contract to each named slot in a benchmark service task.",
     },
     "StartBenchmarkResponse": {"module": "runs", "doc": "Response returned after starting a run."},
     "StopBenchmarkResponse": {

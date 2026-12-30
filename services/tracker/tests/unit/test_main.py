@@ -25,6 +25,7 @@ from botocore.exceptions import ClientError
 from cachetools import TTLCache
 from dateutil.parser import isoparse
 from descope.exceptions import AuthException
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pytest import MonkeyPatch
 from sqlmodel import Session, select
@@ -43,6 +44,7 @@ from main import (
 )
 from tests.project_service import MockProjectRoutes
 from tests.storage_lifecycle_support import MemoryS3
+from tests.unit.agent.test_assignments import upload
 from tests.utils import TEST_ORG_ID, FakeAccessKeys, async_iterator
 from tracker import config
 from tracker.auth.identity import RequestIdentity, get_current_identity, get_current_org, get_current_runner
@@ -93,6 +95,7 @@ from tracker.exceptions import (
 from tracker.executor.launcher import DefinitiveLaunchFailure
 from tracker.local.resources import LocalResources
 from tracker.local.storage import FilesystemObjectStore
+from tracker.runtime.artifacts import benchmark_agent_bundle_key
 from tracker.runtime.artifacts import copy_agent_to_benchmark as copy_agent_artifact_to_benchmark
 from tracker.runtime.logs import TaskLogLine
 from tracker.runtime.storage import ObjectStore, StoredObject, StoredObjectCopy
@@ -108,6 +111,7 @@ from tracker.types import (
     FetchBenchmarksRequest,
     FinalViewResponse,
     LocalBenchmarkArguments,
+    ManagedExecutionContext,
     RunExecutionRequest,
     StartBenchmarkRequest,
 )
@@ -4948,7 +4952,7 @@ async def test_storage_lifecycle_keeps_saved_bucket_and_logs(
     monkeypatch.setattr(main_module.S3ObjectStore, "exists", exists)
     monkeypatch.setattr(main_module.S3ObjectStore, "put_bytes", put_bytes)
     monkeypatch.setattr(main_module, "copy_agent_to_benchmark", copy_agent_artifact_to_benchmark)
-    monkeypatch.setattr(main_module, "get_contract_from_zip_bytes", Mock(return_value=contract))
+    monkeypatch.setattr("tracker.agent.contract.get_contract_from_zip_bytes", Mock(return_value=contract))
     monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
     request = StartBenchmarkRequest(
         contract=contract.model_copy(update={"install_cmd": "", "run_cmd": ""}),
@@ -5121,6 +5125,100 @@ async def test_storage_lifecycle_keeps_saved_bucket_and_logs(
     assert storage.objects["test-bucket", frozen_key] == b"original bundle"
     for operation, arguments in storage.calls:
         assert arguments["Bucket"] == "test-bucket", (operation, arguments)
+
+
+@pytest.mark.description("A start request saves and queues the chosen packages, models and arguments for one run.")
+@pytest.mark.parametrize("local", [True, False], ids=["local", "managed"])
+async def test_start_agent_slots(
+    tmp_path: Path, monkeypatch: MonkeyPatch, database_session: Session, mock_launcher: Any, local: bool
+) -> None:
+    if local:
+        resources = LocalResources(data_root=tmp_path)
+        monkeypatch.setattr(main_module.local_config, "resources", resources)
+        _save_service(database_session, "http://localhost:8001")
+        root = tmp_path / "orgs" / str(TEST_ORG_ID)
+    else:
+        root = tmp_path
+    store = FilesystemObjectStore(root / "objects", root / "staging")
+    if not local:
+        monkeypatch.setattr("tracker.aws.services.S3ObjectStore", Mock(return_value=store))
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
+    monkeypatch.setattr(main_module, "SANDBOX_QUEUE_ENABLED", False)
+    for name in ("alpha", "beta"):
+        await upload(store, name)
+    payload = {
+        "benchmark_name": "swebench",
+        "sandbox_provider": "docker" if local else "daytona",
+        "contract": {
+            "proposer": {"name": "alpha", "model": "left", "kwargs": {"bid": "3"}},
+            "responder": {"name": "beta", "model": "right"},
+        },
+    }
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as http:
+        response = await http.post("/start-benchmark", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["agent_name"] == "multi-agent"
+
+    run_id = UUID(response.json()["benchmark_id"])
+    run = database_session.get(Benchmark, run_id)
+    assert run is not None
+    assert run.arguments.contract.model is None
+
+    (queued,) = mock_launcher.queued_calls
+    context = ManagedExecutionContext.model_validate(queued["execution_context_json"])
+    assert context.benchmark_id == run_id
+    assert context.start_benchmark_request.slot_contracts == run.arguments.slot_contracts
+
+    agents = context.start_benchmark_request.task_contract
+    assert isinstance(agents, dict)
+    assert agents["proposer"].name == "alpha"
+    assert agents["proposer"].kwargs == {"bid": "3", "model": "left"}
+    assert agents["responder"].name == "beta"
+    assert agents["responder"].model == "right"
+    assert all(agent.secrets == {"KEY": "default"} for agent in agents.values())
+    for name in ("alpha", "beta"):
+        assert await store.exists(benchmark_agent_bundle_key(str(run_id), name))
+
+
+@pytest.mark.description("Rejected slot requests leave no run, dispatch or saved packages.")
+@pytest.mark.parametrize("failure", ["missing", "gateway", "commit", "credentials"])
+async def test_reject_agent_slots(
+    tmp_path: Path, monkeypatch: MonkeyPatch, database_session: Session, mock_launcher: Any, failure: str
+) -> None:
+    store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+    monkeypatch.setattr("tracker.aws.services.S3ObjectStore", Mock(return_value=store))
+    monkeypatch.setattr(BenchmarkServiceClient, "verify_task_ids", _verify_single_task_id)
+    await upload(store, "alpha")
+    if failure != "missing":
+        await upload(store, "beta")
+    if failure == "commit":
+        monkeypatch.setattr(main_module, "_ensure_run_capacity", Mock(side_effect=HTTPException(429)))
+    if failure == "gateway":
+        monkeypatch.setattr("tracker.agent.assignments.requires_scoped_gateway", Mock(return_value=True))
+    payload = {
+        "benchmark_name": "swebench",
+        "sandbox_provider": "daytona",
+        "contract": {
+            "proposer": {"name": "alpha", "model": "left"},
+            "responder": {
+                "name": "beta",
+                "model": "right",
+                **({"secrets": {"KEY": "other"}} if failure == "credentials" else {}),
+            },
+        },
+    }
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as http:
+        response = await http.post("/start-benchmark", json=payload)
+
+    assert response.status_code == {"missing": 404, "gateway": 400, "commit": 429, "credentials": 400}[failure], (
+        response.text
+    )
+    assert not mock_launcher.queued_calls
+    assert not database_session.exec(select(Benchmark)).all()
+    assert not [item async for item in store.list_objects("benchmarks/")]
 
 
 @pytest.mark.description("A local Tracker starts a Docker run and drops the client's cloud configuration.")

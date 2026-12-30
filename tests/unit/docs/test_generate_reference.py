@@ -388,7 +388,10 @@ class TestCLIReference:
         secrets = _option(start, "secrets")
         count = _option(start, "count")
 
-        assert _option(start, "agent").required is True
+        assert _option(start, "agent").required is False
+        for name, arity in (("slots", 2), ("slot_models", 2), ("slot_kwargs", 3)):
+            assert _option(start, name).multiple is True
+            assert _option(start, name).nargs == arity
         assert concurrency.constraints == (">= 1",)
         assert secrets.declarations == ("--secret", "-s")
         assert secrets.multiple is True
@@ -413,6 +416,9 @@ class TestCLIReference:
                 cursor = max(positions)
 
         start_section = _section(rendered, "## `valkyrie run start` {#start}")
+        assert "[--slot <SLOT> <AGENT>...]" in start_section
+        assert "[--slot-model <SLOT> <MODEL>...]" in start_section
+        assert "[--slot-kwarg <SLOT> <KEY> <VALUE>...]" in start_section
         assert "[--secret|-s <TEXT> <TEXT>...]" in start_section
         assert "# Example only" not in start_section
         assert "valkyrie run stop $RUN_ID" in _section(rendered, "## `valkyrie run stop` {#stop}")

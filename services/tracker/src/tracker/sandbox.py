@@ -49,6 +49,7 @@ from benchmark_service.sandbox.daytona_v2 import DaytonaV2SandboxProvider
 from benchmark_service.sandbox import SandboxError as ProviderSandboxError
 from benchmark_service.sandbox import SandboxRejectedError as ProviderSandboxRejectedError
 from benchmark_service.sandbox import UnsupportedSandboxConfigError
+from benchmark_service.schemas import RetrieveTaskResponse
 from opentelemetry import trace
 from tenacity import (
     retry,
@@ -61,7 +62,7 @@ from tenacity import (
 )
 
 from tracker.output_zip import ZipSummary, tar_gz_to_zip
-from tracker.runtime.artifacts import benchmark_agent_bundle_key, task_artifact_key, zip_output_key
+from tracker.runtime.artifacts import AGENT_OUTPUT, benchmark_agent_bundle_key, task_artifact_key, zip_output_key
 from tracker.runtime.lifecycle import finish_cleanup
 from tracker.generation_plan import GenerationPlan
 from tracker.runtime.storage import ObjectStore
@@ -381,6 +382,115 @@ def runtime_sandbox(sandbox: Sandbox, source: SandboxSource) -> Sandbox:
     if isinstance(source, ComposeSource):
         return ComposeSandbox(sandbox, source)
     return sandbox
+
+
+async def prepare_agent_slots(
+    sandbox: Sandbox,
+    source: SandboxSource,
+    plan: GenerationPlan,
+    benchmark_id: str,
+    object_store: ObjectStore,
+    *,
+    install: Callable[[Sandbox, AgentContractRequest], Awaitable[None]],
+) -> dict[str, Sandbox]:
+    if not isinstance(source, ComposeSource):
+        raise InvalidSandboxConfigurationError("Agent slots require a Compose source")
+
+    targets: dict[str, Sandbox] = {}
+    containers: set[str] = set()
+    for slot in plan.agents:
+        result = await sandbox.exec(f"{source.compose_command} ps --status running -q {shlex.quote(slot)}", timeout=30)
+        ids = result.output.split()
+        if result.exit_code != 0 or len(ids) != 1:
+            raise InvalidSandboxConfigurationError(
+                f"Agent slot {slot!r} requires exactly one running Compose service container"
+            )
+        if ids[0] in containers:
+            raise InvalidSandboxConfigurationError(f"Agent slot {slot!r} shares another slot's container")
+        containers.add(ids[0])
+        targets[slot] = runtime_sandbox(sandbox, source.model_copy(update={"service": slot}))
+
+    for slot, target in targets.items():
+        await upload_agent_artifacts(target, plan.agents[slot], benchmark_id, object_store)
+    for slot, target in targets.items():
+        await install(target, plan.agents[slot])
+    return targets
+
+
+async def run_agent_slots(
+    targets: Mapping[str, Sandbox],
+    task: RetrieveTaskResponse,
+    plan: GenerationPlan,
+    task_id: str,
+    benchmark_id: str,
+    object_store: ObjectStore,
+    *,
+    log_output: Callable[[str, str], None],
+    execution_is_current: Callable[[], bool] | None = None,
+    extra_env: Mapping[str, dict[str, str]] | None = None,
+    redact_error: Callable[[str], str] | None = None,
+    secret_env_names: tuple[str, ...] = (),
+    user: str | None = None,
+    safe_python_path: bool = True,
+) -> float:
+    if not targets or set(targets) != set(plan.agents) or set(targets) != set(task.agent_slots or ()):
+        raise InvalidSandboxConfigurationError("Each declared agent slot needs a prepared execution target")
+    if plan.staged or plan.episode is not None:
+        raise InvalidSandboxConfigurationError("Agent slots require direct execution without a stage protocol")
+
+    barrier = asyncio.Barrier(len(targets))
+    started_at: float | None = None
+
+    async def ready() -> float:
+        nonlocal started_at
+        await barrier.wait()
+        if started_at is None:
+            started_at = asyncio.get_running_loop().time()
+        return started_at
+
+    async def run_slot(slot: str) -> float:
+        def log(content: str) -> None:
+            log_output(slot, content)
+
+        folder = f"slots/{slot}"
+        try:
+            reason, elapsed = await run_agent(
+                targets[slot],
+                plan.agents[slot],
+                task.problem_path,
+                task_id,
+                log,
+                task.cwd,
+                object_store,
+                plan,
+                ExternalServiceDeadlineController(base_allowance_seconds=plan.allowance_seconds),
+                benchmark_id=benchmark_id,
+                agent_output_s3_key=task_artifact_key(benchmark_id, task_id, f"{folder}/{AGENT_OUTPUT}"),
+                artifact_folder=folder,
+                log_line=log,
+                mcp_servers=task.mcp_servers,
+                skills_dir=task.skills_dir,
+                task_dir=task.task_dir,
+                execution_is_current=execution_is_current,
+                extra_env=extra_env[slot] if extra_env is not None else None,
+                redact_error=redact_error,
+                secret_env_names=secret_env_names,
+                user=user,
+                safe_python_path=safe_python_path,
+                wait_for_start=ready,
+            )
+            if reason is not None:
+                raise AgentRunFailedError(reason.value)
+            return elapsed
+        except Exception as error:
+            error.add_note(f"Agent slot {slot!r}")
+            raise
+
+    running = [asyncio.create_task(run_slot(slot)) for slot in plan.agents]
+    try:
+        return max(await asyncio.gather(*running))
+    finally:
+        await finish_cleanup(asyncio.create_task(_cancel_and_join_controlled_tasks(*running)))
 
 
 class SandboxSourceRejectedError(ProviderSandboxRejectedError):
@@ -1251,6 +1361,7 @@ async def _stream_controlled_output(
     redact_error: Callable[[str], str] | None = None,
     secret_env_names: tuple[str, ...] = (),
     on_timeout_stop: Callable[[], Awaitable[None]] | None = None,
+    wait_for_start: Callable[[], Awaitable[float]] | None = None,
 ) -> tuple[AgentCausedExitReason | None, float]:
     loop = asyncio.get_running_loop()
     controller = deadline_controller
@@ -1263,9 +1374,9 @@ async def _stream_controlled_output(
         if error_path is not None:
             await _exec(sandbox, f"mkdir -p {shlex.quote(_STATUS_DIR)}")
             env_vars[AGENT_ERROR_PATH_ENV] = error_path
+        started_at = await wait_for_start() if wait_for_start is not None else loop.time()
         if stage is None:
-            controller.begin_generation(now=loop.time())
-        started_at = loop.time()
+            controller.begin_generation(now=started_at)
         workload = _CommandWorkload(sandbox, command, cwd=cwd, env_vars=env_vars or None)
     except BaseException as original:
 
@@ -2273,6 +2384,7 @@ async def run_agent(
     on_search_costs: Callable[[list[SearchCharge]], Awaitable[None]] | None = None,
     safe_python_path: bool = True,
     on_output_archived: Callable[[str], Awaitable[None]] | None = None,
+    wait_for_start: Callable[[], Awaitable[float]] | None = None,
 ) -> tuple[AgentCausedExitReason | None, float]:
     if contract.isolate_agent_uid and (user is not None or plan.episode is None):
         raise InvalidSandboxConfigurationError("UID isolation requires an episode without agent.user")
@@ -2307,7 +2419,9 @@ async def run_agent(
             f"; [ ! -d /logs ] || find /logs -mindepth 1 \\( {' -o '.join(f'-path {path}' for path in LOG_DIRS)} \\) -prune"
             f" -o -user 0 ! -type l -exec chown {shlex.quote(user)} {{}} +"
         )
-    await _exec(sandbox, setup)
+    setup_result = await _exec(sandbox, setup)
+    if plan.agents and setup_result.exit_code != 0:
+        raise SandboxSetupError(f"Failed to prepare working directory for {contract.name}")
     stage_key = await _provision_stage(sandbox, isolate_agent_uid=contract.isolate_agent_uid) if plan.staged else None
     if plan.episode is not None:
         turns = contract.turns
@@ -2432,13 +2546,21 @@ async def run_agent(
             redact_error=redact_error if plan.episode is None else None,
             secret_env_names=secret_env_names,
             on_timeout_stop=kill_agent_group,
+            wait_for_start=wait_for_start,
         )
-    except AgentRunFailedError:
-        await upload_outputs(preserve_agent_error=True, tar_timeout_s=_FAILED_AGENT_TAR_TIMEOUT_SECONDS)
+    except BaseException as error:
+        if plan.agents:
+            await finish_cleanup(asyncio.create_task(kill_agent_group()))
+        elif isinstance(error, AgentRunFailedError):
+            await upload_outputs(preserve_agent_error=True, tar_timeout_s=_FAILED_AGENT_TAR_TIMEOUT_SECONDS)
         raise
     finally:
         if search_cost_path is not None and on_search_costs is not None:
             await _collect_search_costs(sandbox, search_cost_path, on_search_costs, log_line)
+
+    if plan.agents and exit_reason is not None:
+        await kill_agent_group()
+        return exit_reason, agent_run_time
 
     if exit_reason == AgentCausedExitReason.TIMEOUT:
         await kill_agent_group()

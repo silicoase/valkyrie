@@ -4820,6 +4820,52 @@ class TestSandboxLifecycle:
         assert isinstance(wrapped, ComposeSandbox)
         assert unwrapped is outer_sandbox
 
+    @pytest.mark.description("Every slot needs a distinct running container before the first package is uploaded.")
+    @pytest.mark.parametrize(
+        "second",
+        [
+            ExecResult(exit_code=1, output="no such service"),
+            ExecResult(exit_code=0),
+            ExecResult(exit_code=0, output="second\nthird"),
+            ExecResult(exit_code=0, output="first"),
+        ],
+    )
+    async def test_invalid_slot_service(self, second: ExecResult) -> None:
+        outer = AsyncMock()
+        outer.exec.side_effect = [ExecResult(exit_code=0, output="first"), second]
+        store = AsyncMock()
+        install = AsyncMock()
+        with pytest.raises(InvalidSandboxConfigurationError, match="responder"):
+            await sandbox_module.prepare_agent_slots(
+                outer,
+                ComposeSource(outer=ImageSource(image="docker:dind")),
+                GenerationPlan(
+                    allowance_seconds=None,
+                    staged=False,
+                    episode=None,
+                    agents={slot: AgentContractRequest(name="same") for slot in ("proposer", "responder")},
+                ),
+                "run",
+                store,
+                install=install,
+            )
+        assert not store.mock_calls
+        install.assert_not_awaited()
+
+    @pytest.mark.description("A slot cannot fall back to running directly in the shared outer sandbox.")
+    async def test_slot_requires_compose(self) -> None:
+        outer = AsyncMock()
+        with pytest.raises(InvalidSandboxConfigurationError, match="Compose"):
+            await sandbox_module.prepare_agent_slots(
+                outer,
+                ImageSource(image="python"),
+                GenerationPlan(None, False, None, agents={"proposer": AgentContractRequest(name="example")}),
+                "run",
+                AsyncMock(),
+                install=AsyncMock(),
+            )
+        assert not outer.mock_calls
+
     @pytest.mark.description("Sandbox spans record only the sandbox ID and state.")
     def test_sandbox_span_helpers_set_safe_fields(self, monkeypatch: pytest.MonkeyPatch) -> None:
         span_attributes: dict[str, str | int] = {}

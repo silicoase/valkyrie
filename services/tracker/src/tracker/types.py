@@ -9,12 +9,12 @@ from enum import Enum
 import json
 from hashlib import sha256
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, TypeAliasType, cast
+from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, Self, TypeAliasType, TypeVar, cast
 from uuid import UUID, uuid4, uuid5
 
 from benchmark_service import ImageSource, SandboxSource
 from benchmark_service.client import BenchmarkServiceClient
-from benchmark_service.schemas import DatasetVersion
+from benchmark_service.schemas import AgentSlotName, DatasetVersion
 from pydantic.json_schema import SkipJsonSchema
 from pydantic import (
     AfterValidator,
@@ -139,6 +139,23 @@ class AgentContractRequest(BaseModel):
     agent_release: AgentReleaseSelection | None = None
     _model_default_kwargs: frozenset[str] = PrivateAttr(default_factory=frozenset[str])
 
+    @classmethod
+    def slot_summary(cls, agents: list[Self], gateway: Self | None) -> Self:
+        shared = agents[0]
+        model = shared.model if all(agent.model == shared.model for agent in agents) else None
+        summary = cls(
+            name="multi-agent",
+            secrets=shared.secrets,
+            model=model,
+            inference_settings_attested=bool(model) and all(agent.inference_settings_attested for agent in agents),
+        )
+        if gateway is not None:
+            summary.kwargs = gateway.model_defaults()
+            summary._model_default_kwargs = frozenset(summary.kwargs)
+            if "companion_models" in gateway.kwargs:
+                summary.kwargs["companion_models"] = gateway.kwargs["companion_models"]
+        return summary
+
     def model_defaults(self) -> dict[str, str]:
         return {name: self.kwargs[name] for name in self._model_default_kwargs if name in self.kwargs}
 
@@ -174,6 +191,9 @@ class AgentContractRequest(BaseModel):
                 normalized_artifacts.append(artifact.model_copy(update={"path": normalized_path}))
 
         return normalized_artifacts
+
+
+AgentAssignments = Annotated[dict[AgentSlotName, AgentContractRequest], Field(min_length=1)]
 
 
 class RunMonitoring(BaseModel):
@@ -271,6 +291,7 @@ class _BenchmarkArguments(BaseModel):
     model_config = {"extra": "forbid"}
 
     contract: AgentContractRequest
+    slot_contracts: AgentAssignments | None = Field(default=None, exclude_if=lambda value: value is None)
     agent_attempts: list[AgentExecutionAttempt] = Field(default_factory=list, exclude_if=lambda attempts: not attempts)
     concurrency: StoredRunConcurrency
     use_default_concurrency: bool = Field(default=False, exclude=True)
@@ -1086,13 +1107,16 @@ RunConcurrency = Annotated[int, AfterValidator(_validate_concurrency)]
 StrictRunConcurrency = Annotated[int, Field(ge=1, strict=True), AfterValidator(_validate_concurrency)]
 
 
-class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
+Contract = TypeVar("Contract", bound=AgentContractRequest | AgentAssignments)
+
+
+class BenchmarkRunRequest(FetchBenchmarkTasksRequest, Generic[Contract]):
     model_config = ConfigDict(hide_input_in_errors=True)
 
     benchmark_name: Annotated[str, AfterValidator(validate_run_name)]
     environment: Literal["aws", "local"] = "aws"
     properties: AWSResources | LocalResources | None = None
-    contract: AgentContractRequest
+    contract: Contract
     concurrency: RunConcurrency = DEFAULT_RUN_CONCURRENCY
     priority: int | None = Field(default=None, strict=True, ge=0, le=4)
     label: str | None = None
@@ -1114,6 +1138,10 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
     )
 
     @property
+    def task_contract(self) -> AgentContractRequest | AgentAssignments:
+        return self.contract
+
+    @property
     def concurrency_was_omitted(self) -> bool:
         return "concurrency" not in self.model_fields_set
 
@@ -1121,7 +1149,7 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
         return self.model_dump(exclude={"concurrency"} if self.concurrency_was_omitted else None)
 
     @model_validator(mode="after")
-    def validate_run_source(self) -> "StartBenchmarkRequest":
+    def validate_run_source(self) -> Self:
         if self.dataset_ref is None:
             validate_benchmark_name(self.benchmark_name)
             return self
@@ -1133,7 +1161,7 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
         return self
 
     @model_validator(mode="after")
-    def validate_execution_environment(self) -> "StartBenchmarkRequest":
+    def validate_execution_environment(self) -> Self:
         if self.environment == "aws":
             if isinstance(self.properties, LocalResources):
                 raise ValueError("AWS execution cannot include local resources")
@@ -1186,11 +1214,25 @@ class StartBenchmarkRequest(FetchBenchmarkTasksRequest):
         return self.benchmark_service_client()
 
 
+class StartBenchmarkRequest(BenchmarkRunRequest[AgentContractRequest]):
+    pass
+
+
 class RunExecutionRequest(StartBenchmarkRequest):
+    slot_contracts: AgentAssignments | None = Field(default=None, exclude_if=lambda value: value is None)
     concurrency: StoredRunConcurrency = DEFAULT_RUN_CONCURRENCY
     resolved_dataset_version: DatasetVersion | None = None
     monitoring_rules: RunMonitoringRules | None = None
     restrict_custom_destination: bool = True
+
+    @property
+    def task_contract(self) -> AgentContractRequest | AgentAssignments:
+        if self.slot_contracts is None:
+            return self.contract
+        return {
+            slot: agent.model_copy(update={"secrets": dict(self.contract.secrets)})
+            for slot, agent in self.slot_contracts.items()
+        }
 
     @property
     def benchmark_service(self) -> BenchmarkServiceClient:

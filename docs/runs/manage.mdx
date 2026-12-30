@@ -96,7 +96,7 @@ These options change what the rerun uses:
 
 | Option | Effect |
 | --- | --- |
-| `--update-agent` | Uses the agent's current files in your library, so a code fix you pushed takes effect. The run keeps the contract it started with, so changes to `run_cmd`, `install_cmd`, or parameters don't. Not allowed while the run is in progress. |
+| `--update-agent` | Uses the agent's current files in your library, so a code fix you pushed takes effect. The run keeps the contract it started with, so changes to `run_cmd`, `install_cmd`, or parameters don't. Unavailable for runs in progress or runs with agent slots. |
 | `--from-scratch` | Grades each task from the beginning, discarding saved grading progress. |
 | `--benchmark-url` | Sends the rerun to a new benchmark service URL, for example after a tunnel restarts. |
 | `-s ENV_VAR SECRET` | Adds or replaces a secret mapping, for example after you rotate a key. |

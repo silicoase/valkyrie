@@ -44,6 +44,7 @@ def start_benchmark_request_to_benchmark(
                 "environment": request.environment,
                 "properties": request.properties,
                 "contract": request.contract,
+                "slot_contracts": request.slot_contracts if isinstance(request, RunExecutionRequest) else None,
                 "concurrency": request.concurrency,
                 "use_default_concurrency": request.concurrency_was_omitted,
                 "priority": request.priority,

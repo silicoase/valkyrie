@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import UUID
 
 if TYPE_CHECKING:
+    from tracker.agent.assignments import SlottedRunRequest
     from tracker.types import StartBenchmarkRequest
 
 import sentry_sdk
@@ -233,13 +234,13 @@ def _egress_mode(egress_allowlist: list[str], install_egress: Literal["*"] | lis
     return "default"
 
 
-def _dataset_name_tag(request: StartBenchmarkRequest) -> str | None:
+def _dataset_name_tag(request: StartBenchmarkRequest | SlottedRunRequest) -> str | None:
     if request.dataset_ref is not None:
         return getattr(request.dataset_ref, "dataset", None) or request.dataset_ref.kind
     return request.dataset
 
 
-def _dataset_version_tag(request: StartBenchmarkRequest) -> str | None:
+def _dataset_version_tag(request: StartBenchmarkRequest | SlottedRunRequest) -> str | None:
     if request.dataset_ref is not None:
         return getattr(request.dataset_ref, "ref", None)
     if (resolved := getattr(request, "resolved_dataset_version", None)) is not None:
@@ -248,21 +249,23 @@ def _dataset_version_tag(request: StartBenchmarkRequest) -> str | None:
 
 
 def set_run_context(
-    request: StartBenchmarkRequest,
+    request: StartBenchmarkRequest | SlottedRunRequest,
     *,
     sandbox_provider: str | None = None,
 ) -> None:
     try:
-        contract = request.contract
+        contract = None if isinstance(request.contract, dict) else request.contract
         tags: dict[str, str | None] = {
             "benchmark_name": request.benchmark_name,
-            "agent_name": contract.name,
+            "agent_name": contract.name if contract else "multi-agent",
             "sandbox_provider": sandbox_provider or request.sandbox_provider,
-            "model": contract.model,
-            "agent_release": contract.agent_release.reference if contract.agent_release is not None else None,
+            "model": contract.model if contract else None,
+            "agent_release": contract.agent_release.reference
+            if contract and contract.agent_release is not None
+            else None,
             "dataset_name": _dataset_name_tag(request),
             "dataset_version": _dataset_version_tag(request),
-            "egress_mode": _egress_mode(contract.egress_allowlist, contract.install_egress),
+            "egress_mode": _egress_mode(contract.egress_allowlist, contract.install_egress) if contract else None,
             "run_environment": request.environment,
             "model_keys": request.model_keys,
         }

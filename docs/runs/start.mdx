@@ -26,6 +26,22 @@ valkyrie run start --agent my-agent --benchmark swebench \
   --model anthropic/claude-sonnet-4-6 -k temperature 0.2
 ```
 
+## Assign agents to slots
+
+For a benchmark service that names slots, assign one published agent to each slot. For example, if your `ultimatum` task declares `proposer` and `responder`, start both agents in one run.
+
+```bash
+valkyrie run start --benchmark ultimatum \
+  --slot proposer negotiator --slot-model proposer openai/gpt-4.1 \
+  --slot responder reviewer --slot-model responder openai/gpt-4.1-mini
+```
+
+- Use the same agent name twice to compare two configurations of one package.
+- To set a parameter on one participant, add `--slot-kwarg proposer bid 3`. Both agents share the secret references passed with `--secret`.
+- A shared model gateway requires matching models and gateway settings. Use different models only when the agents supply their own model access.
+- Both agents start concurrently in one sandbox. The task controls when each can act.
+- Slots work with a single benchmark service run. Run groups, hosted dataset references, and dataset folders require `--agent`.
+
 ## Run part of a dataset
 
 A run covers the benchmark's `default` dataset unless you choose otherwise. Pick another

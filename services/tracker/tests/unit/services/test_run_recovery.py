@@ -2,6 +2,7 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -9,6 +10,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import anyio
+import httpx
 import pytest
 from benchmark_service import SandboxAccountRejectedError, SandboxNotFoundError, SandboxProvider, SandboxQuery
 from benchmark_service.client import BenchmarkServiceClient
@@ -26,13 +28,17 @@ from executor_protocol import SUPPORTED_PROTOCOL_VERSION, ExecutorDispatchStatus
 from main import app
 from tests.factories import make_benchmark, make_error_result, make_evaluation_result
 from tests.project_service import MockProjectRoutes
+from tests.unit.agent.test_assignments import upload
 from tests.unit.services.task_execution_support import (
     MockLauncher,
     make_retrieve_task_response,
 )
 from tests.utils import TEST_ORG_ID, FakeAccessKeys
 from tracker import config
+from tracker.agent.assignments import SlottedRunRequest
 from tracker.auth.identity import RequestIdentity, get_current_org
+from tracker.local.storage import FilesystemObjectStore
+from tracker.runtime.artifacts import agent_bundle_key, benchmark_agent_bundle_key
 from tracker.aws.resolver import deployment_aws_runtime
 from tracker.aws.runtime import AWSResources, AWSRuntime
 from tracker.aws.services import CloudRuntimeFactory
@@ -1940,6 +1946,70 @@ class TestRunRecovery:
         assert stored_task is not None
         assert stored_task.status == TaskStatus.PENDING
         force_stop.assert_not_awaited()
+
+    @pytest.mark.description("A recovered dispatch keeps both assignments and frozen packages after a new upload.")
+    @pytest.mark.parametrize("retry", [False, True], ids=["resume", "retry"])
+    @pytest.mark.usefixtures("verify_requested_task_ids")
+    async def test_recover_agent_slots(
+        self,
+        example_benchmark_object: Benchmark,
+        database_session: Session,
+        mock_launcher: MockLauncher,
+        tmp_path: Path,
+        retry: bool,
+    ) -> None:
+        run = example_benchmark_object
+        store = FilesystemObjectStore(tmp_path / "objects", tmp_path / "staging")
+        for name in ("alpha", "beta"):
+            await upload(store, name)
+        selection = SlottedRunRequest(
+            benchmark_name=run.name,
+            sandbox_provider_secret_name="provider-secret",
+            properties=_RESOURCES,
+            task_ids=["task_0"],
+            contract={
+                "proposer": AgentContractRequest(name="alpha", model="left", kwargs={"bid": "3"}),
+                "responder": AgentContractRequest(name="beta", model="right"),
+            },
+        )
+        original = await selection.prepare_execution(store, run.id)
+        run.arguments = start_benchmark_request_to_benchmark(original, self._test_starter).arguments
+        run.status = BenchmarkStatus.STOPPED
+        task = Task(
+            org_id=run.org_id,
+            task_id="task_0",
+            benchmark=run.id,
+            status=TaskStatus.ERROR if retry else TaskStatus.STOPPED,
+        )
+        database_session.add_all([run, task])
+        database_session.commit()
+        await store.put_bytes(agent_bundle_key("alpha"), b"replacement")
+        await store.delete(agent_bundle_key("beta"))
+
+        path = f"/retry-or-resume-benchmark/{run.id}"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as http:
+            denied = await http.post(f"{path}?update_agent=true", json={"task_ids": ["task_0"]})
+            assert denied.status_code == 400
+            assert not mock_launcher.queued_calls
+
+            response = await http.post(
+                path, params={"retry": retry}, json={"task_ids": ["task_0"], "secrets": {"KEY": "rotated"}}
+            )
+
+        assert response.status_code == 200, response.text
+        payload = ManagedExecutionContext.model_validate(mock_launcher.queued_calls[0]["execution_context_json"])
+        assert payload.benchmark_id == run.id
+        assert payload.verified_task_ids == ["task_0"]
+
+        request = payload.start_benchmark_request
+        assert request.slot_contracts == original.slot_contracts
+        agents = request.task_contract
+        assert isinstance(agents, dict)
+        assert agents["proposer"].kwargs == {"model": "left", "bid": "3"}
+        assert agents["responder"].model == "right"
+        for agent in agents.values():
+            assert agent.secrets == {"KEY": "rotated"}
+            assert await store.get_bytes(benchmark_agent_bundle_key(str(run.id), agent.name)) != b"replacement"
 
     @pytest.mark.description("Retry and resume upload the agent bundle before queueing and keep the saved contract.")
     @pytest.mark.parametrize("agent_exists", [True, False])

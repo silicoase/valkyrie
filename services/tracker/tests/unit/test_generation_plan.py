@@ -4,6 +4,7 @@ from benchmark_service.sandbox.types import ImageSource, Resources
 from benchmark_service.schemas import CreditedGeneration, Episode, RetrieveTaskResponse
 from tracker.exceptions import InvalidSandboxConfigurationError
 from tracker.generation_plan import GenerationPlan
+from tracker.types import AgentContractRequest
 
 
 @pytest.mark.description("A task fills in the default clock and staging.")
@@ -52,7 +53,10 @@ def _task_with_slots(names: list[str] | None) -> RetrieveTaskResponse:
 
 @pytest.mark.description("The evaluator can assign the declared names in any order under one task deadline.")
 def test_agent_slot_assignments() -> None:
-    plan = GenerationPlan.from_task(_task_with_slots(["seller", "buyer"]), assigned_slots={"buyer", "seller"})
+    buyer = AgentContractRequest(name="cautious", run_cmd="bid")
+    seller = AgentContractRequest(name="bold", run_cmd="offer")
+    plan = GenerationPlan.from_task(_task_with_slots(["seller", "buyer"]), contract={"buyer": buyer, "seller": seller})
+    assert list(plan.agents.items()) == [("seller", seller), ("buyer", buyer)]
     assert plan.allowance_seconds == 12
     assert plan.episode is None
 
@@ -60,7 +64,13 @@ def test_agent_slot_assignments() -> None:
 @pytest.mark.description("A slotted task cannot silently fall back to the single agent.")
 def test_no_agent_slot_assignments() -> None:
     with pytest.raises(InvalidSandboxConfigurationError, match="Expected agent slots"):
-        GenerationPlan.from_task(_task_with_slots(["seller", "buyer"]))
+        GenerationPlan.from_task(_task_with_slots(["seller", "buyer"]), contract=AgentContractRequest(name="default"))
+
+
+@pytest.mark.description("A task cannot start until the uploaded agent has a run command.")
+def test_unresolved_contract() -> None:
+    with pytest.raises(InvalidSandboxConfigurationError, match="seller"):
+        GenerationPlan.from_task(_task_with_slots(["seller"]), contract={"seller": AgentContractRequest(name="a")})
 
 
 @pytest.mark.description("A run rejects missing, extra, or incorrectly named agent assignments.")
@@ -75,4 +85,7 @@ def test_no_agent_slot_assignments() -> None:
 )
 def test_mismatched_agent_slots(declared: list[str] | None, assigned: set[str]) -> None:
     with pytest.raises(InvalidSandboxConfigurationError, match="Expected agent slots"):
-        GenerationPlan.from_task(_task_with_slots(declared), assigned_slots=assigned)
+        GenerationPlan.from_task(
+            _task_with_slots(declared),
+            contract={name: AgentContractRequest(name="example") for name in assigned},
+        )

@@ -796,11 +796,14 @@ Task guidance: [Run guides](/runs/start).
 
 ## `valkyrie run start` {#start}
 
-Start a run of an agent on a benchmark.
+Start a benchmark run with one agent or a set of named slots.
 
 ```bash Syntax
 valkyrie run start \
-  --agent <TEXT> \
+  [--agent <TEXT>] \
+  [--slot <SLOT> <AGENT>...] \
+  [--slot-model <SLOT> <MODEL>...] \
+  [--slot-kwarg <SLOT> <KEY> <VALUE>...] \
   [--agent-release <TEXT>] \
   [--agent-sha256 <TEXT>] \
   [--model <TEXT>...] \
@@ -840,8 +843,23 @@ valkyrie run start \
 **Options**
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">
-  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--agent"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">required · <code>{"text"}</code></span></div>
-  <p className="mb-0 mt-1">{"Published agent name or local agent path (e.g., claude_code or ./claude_code), or oracle to run each task's solution."}</p>
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--agent"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"text"}</code></span></div>
+  <p className="mb-0 mt-1">{"Published agent name, local agent path, or `oracle` to run each task's solution. Required unless using `--slot`."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--slot"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"tuple[text, text]"}</code> · constraints: {"2 values; repeatable"}</span></div>
+  <p className="mb-0 mt-1">{"Assign a published agent to a named slot. Repeat once per slot in the benchmark service task."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--slot-model"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"tuple[text, text]"}</code> · constraints: {"2 values; repeatable"}</span></div>
+  <p className="mb-0 mt-1">{"Model for one named slot. Defaults to the agent's own setting."}</p>
+</div>
+
+<div className="border-b border-gray-200 py-3 dark:border-gray-800">
+  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1"><span className="break-all font-mono text-sm">{"--slot-kwarg"}</span><span className="min-w-0 break-words text-sm text-gray-500 dark:text-gray-400">optional · <code>{"tuple[text, text, text]"}</code> · constraints: {"3 values; repeatable"}</span></div>
+  <p className="mb-0 mt-1">{"Argument for one named slot. Repeat for additional arguments."}</p>
 </div>
 
 <div className="border-b border-gray-200 py-3 dark:border-gray-800">

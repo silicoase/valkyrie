@@ -504,6 +504,8 @@ async def _process_benchmark(
             executor_dispatch_id=executor_dispatch_id,
         ):
             pass
+        if request.slot_contracts != arguments.slot_contracts:
+            raise TrackerServiceError("Queued agent slots do not match the saved run")
         if request.resolved_dataset_version != arguments.dataset_version or (
             arguments.dataset_version is not None and request.dataset != arguments.dataset
         ):

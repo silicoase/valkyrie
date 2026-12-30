@@ -177,6 +177,9 @@ def _cli_parameters(parameters: Sequence[CLIParameterReference], kind: str) -> s
 
 def _metavar(parameter: CLIParameterReference) -> str:
     if parameter.metavar:
+        names = parameter.metavar.split()
+        if len(names) == parameter.nargs:
+            return " ".join(f"<{name}>" for name in names)
         values = [f"<{parameter.metavar}>" for _ in range(max(parameter.nargs, 1))]
     elif parameter.kind == "argument":
         values = [f"<{parameter.declarations[0]}>" for _ in range(max(parameter.nargs, 1))]
