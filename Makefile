@@ -66,6 +66,7 @@ lint: venv_check
 	@uv run python scripts/check_descriptions.py
 	@uv run python scripts/check_doc_paragraphs.py
 	@uv run python scripts/check_tracker_no_utils.py
+	@uv run python scripts/check_locked_fastapi.py
 
 test: venv_check
 	@uv run pytest -n auto tests/unit/cli tests/unit/tui tests/unit/sdk tests/unit/docs tests/contract \

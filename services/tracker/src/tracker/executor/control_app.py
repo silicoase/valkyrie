@@ -1,5 +1,6 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.routing import iter_route_contexts
 
 from tracker.exceptions import ExecutionAuthorityRevoked
 from tracker.executor import (
@@ -30,3 +31,6 @@ async def authority_revoked(_request: Request, error: ExecutionAuthorityRevoked)
         status_code=409,
         content={"detail": {"code": AUTHORITY_REVOKED_CODE, "message": str(error)}},
     )
+
+
+prebuilt_route_contexts = tuple(iter_route_contexts(app.routes))

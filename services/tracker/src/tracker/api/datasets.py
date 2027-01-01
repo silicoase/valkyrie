@@ -19,7 +19,7 @@ from tracker.types import (
     ResourceUpdateRequest,
 )
 
-router = APIRouter(prefix="/benchmarks/{benchmark}/datasets")
+router = APIRouter(prefix="/v1/benchmarks/{benchmark}/datasets")
 
 
 NOT_FOUND: dict[int | str, dict[str, Any]] = {
