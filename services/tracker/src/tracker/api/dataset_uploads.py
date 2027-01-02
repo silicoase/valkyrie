@@ -39,7 +39,7 @@ from tracker.types import (
 )
 
 router = APIRouter(
-    prefix="/benchmarks/{benchmark}/datasets/{name}/uploads",
+    prefix="/v1/benchmarks/{benchmark}/datasets/{name}/uploads",
     responses={
         403: {
             "model": ErrorMessage,

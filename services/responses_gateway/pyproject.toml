@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Python dependencies of the Responses API gateway adapter image"
 requires-python = "==3.12.*"
 dependencies = [
-  "fastapi==0.136.0",
+  "fastapi==0.163.2",
   "cryptography==50.0.2",
   "httpx==0.28.1",
   "pydantic==2.13.4",

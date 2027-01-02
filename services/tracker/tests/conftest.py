@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncGenerator, Callable, Generator
 from datetime import UTC, datetime, timedelta
 import sqlite3
@@ -50,6 +51,7 @@ from tracker.executor.control_store import invocation_digest
 from tracker.executor.control_tasks import TaskControl
 from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.repositories import project as project_repository
+from tracker.runtime.lifecycle import finish_cleanup
 
 if TYPE_CHECKING:
     from testcontainers.postgres import PostgresContainer
@@ -142,6 +144,11 @@ def control_postgres_session(control_postgres_engine: Engine) -> Generator[Sessi
         yield session
 
 
+class _InProcessControlTransport(httpx.ASGITransport):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await finish_cleanup(asyncio.create_task(super().handle_async_request(request)))
+
+
 @pytest.fixture
 async def bound_controls(
     monkeypatch: pytest.MonkeyPatch,
@@ -197,7 +204,7 @@ async def bound_controls(
                 yield request_session
 
         monkeypatch.setitem(control_app.dependency_overrides, get_session, server_session)
-        http = httpx.AsyncClient(transport=httpx.ASGITransport(app=control_app), base_url="http://control.test")
+        http = httpx.AsyncClient(transport=_InProcessControlTransport(app=control_app), base_url="http://control.test")
         client = ControlClient(http=http, dispatch_id=dispatch.id, invocation_key=invocation_key)
         clients.append(client)
         ref = DispatchRef(benchmark_id=benchmark.id, dispatch_id=dispatch.id)

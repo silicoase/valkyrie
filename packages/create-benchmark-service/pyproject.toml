@@ -43,7 +43,7 @@ dev = [
     "httpx2>=2.16.0",
     "cryptography>=44.0.0",
     "opentelemetry-sdk>=1.20.0",
-    "opentelemetry-instrumentation-httpx>=0.61b0,<0.62",
+    "opentelemetry-instrumentation-httpx>=0.65b0,<0.66",
     "types-pyyaml>=6.0.12",
     "create-benchmark-service[vals-ai]",
     "pytest-xdist>=3.8.0",

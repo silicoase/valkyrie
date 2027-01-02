@@ -19,7 +19,7 @@ from tracker.types import (
     ResourceUpdateRequest,
 )
 
-router = APIRouter(prefix="/benchmarks")
+router = APIRouter(prefix="/v1/benchmarks")
 
 
 NOT_FOUND: dict[int | str, dict[str, Any]] = {404: {"description": "The organization has no benchmark with this name"}}

@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event
+from time import sleep
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
@@ -22,6 +23,7 @@ from benchmark_service import (
 from benchmark_service.client import BenchmarkServiceClient
 from sqlalchemy import NullPool, create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlmodel import Session, select
 
@@ -2399,6 +2401,45 @@ def test_budget_cycle_limits_database_checkout(postgres_engine: Engine, monkeypa
                 coordinator.SharedPoolScheduler()._run_budget_admission_cycle()
     finally:
         engine.dispose()
+
+
+@pytest.mark.description(
+    "A Budget cycle pauses budgets only when the database ends its transaction, not on a query bug."
+)
+@pytest.mark.parametrize(
+    "statement,pauses",
+    [
+        (
+            "SET LOCAL idle_in_transaction_session_timeout = 50",
+            {"claim-model": "budget_unreachable"},
+        ),
+        ("SELECT missing_column", {}),
+    ],
+    ids=["idle_in_transaction_kill", "query_bug"],
+)
+def test_budget_cycle_pauses_after_a_database_timeout(
+    postgres_engine: Engine,
+    postgres_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    statement: str,
+    pauses: dict[str, str],
+) -> None:
+    ModelBudgetRepository(postgres_session).remember({"claim-model"}, True, 1, quota_key="claim-model")
+    postgres_session.commit()
+
+    def claim_attempts(repository: ModelBudgetRepository) -> list[object]:
+        repository._session.connection().execute(text(statement))
+        sleep(0.2)
+        return []
+
+    monkeypatch.setattr(ModelBudgetRepository, "claim_attempts", claim_attempts)
+    monkeypatch.setattr(coordinator, "dispatch_budget_keys", lambda _: {"claim-model"})
+    monkeypatch.setattr(coordinator, "next_budget_claim_sequence", lambda: 1)
+
+    with pytest.raises(DBAPIError):
+        coordinator.SharedPoolScheduler(postgres_engine)._run_budget_admission_cycle()
+
+    assert ModelBudgetRepository(postgres_session).quota_pauses({"claim-model"}) == pauses
 
 
 @pytest.mark.description("Budget renews again while pool discovery is blocked.")

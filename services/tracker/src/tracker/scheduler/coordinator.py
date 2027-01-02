@@ -647,7 +647,9 @@ class SharedPoolScheduler:
         ) as error:
             if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 409:
                 raise
-            if isinstance(error, DBAPIError) and getattr(error.orig, "pgcode", None) not in {"57014", "55P03"}:
+            if isinstance(error, DBAPIError) and not (
+                error.connection_invalidated or getattr(error.orig, "pgcode", None) in {"57014", "55P03"}
+            ):
                 raise
             self._pause_unreachable_budget(
                 cancelled, still_leading, self._fault_writeback_deadline(deadline), observed_at=observed_at

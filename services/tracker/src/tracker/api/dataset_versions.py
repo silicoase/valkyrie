@@ -58,7 +58,7 @@ from tracker.types import (
     VersionCreateRequest,
 )
 
-router = APIRouter(prefix="/benchmarks/{benchmark}/datasets/{name}")
+router = APIRouter(prefix="/v1/benchmarks/{benchmark}/datasets/{name}")
 
 ZIP_MEDIA_TYPE = "application/zip"
 PRESIGNED_URL_EXPIRES_SECONDS = 300

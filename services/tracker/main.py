@@ -19,13 +19,13 @@ from benchmark_service.client import BenchmarkServiceError, BenchmarkServiceUnau
 from benchmark_service.schemas import DatasetVersion as BenchmarkDatasetVersion
 from benchmark_service.schemas import ResolveDatasetResponse, VerifyTaskIdsResponse
 from botocore.config import Config
-from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from fastapi.routing import APIRoute
+from fastapi.routing import APIRoute, iter_route_contexts
 from opentelemetry.propagate import inject
 from pydantic import ValidationError
 from sqlalchemy.engine import Connection, Engine
@@ -581,12 +581,10 @@ app.include_router(key_requests_router)
 app.include_router(gateway_services_router)
 app.include_router(run_groups_router)
 app.include_router(usage_tokens_router)
-v1 = APIRouter(prefix="/v1")
-v1.include_router(benchmark_definitions_router)
-v1.include_router(datasets_router)
-v1.include_router(dataset_versions_router)
-v1.include_router(dataset_uploads_router)
-app.include_router(v1)
+app.include_router(benchmark_definitions_router)
+app.include_router(datasets_router)
+app.include_router(dataset_versions_router)
+app.include_router(dataset_uploads_router)
 
 
 def _executor_telemetry_context() -> ExecutorTelemetryContext:
@@ -4887,3 +4885,6 @@ async def fetch_run_outputs(
         media_type="application/x-tar",
         headers={"Content-Disposition": f"attachment; filename=benchmark_{benchmark_id}_outputs.tar"},
     )
+
+
+prebuilt_route_contexts = tuple(iter_route_contexts(app.routes))

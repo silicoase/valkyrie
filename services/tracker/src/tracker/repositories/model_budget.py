@@ -30,6 +30,7 @@ from tracker.repositories.advisory_lock import advisory_lock_key
 from tracker.types import ModelBudgetDispatchScope, ModelBudgetGrantBinding
 
 _CLAIM_FENCE_KEY = 816376413065400731
+CYCLE_TIMEOUT_MS = 2000
 
 
 def history_attempts(session: Session, cursor: HistoryCursor, source: str) -> list[HistoryAttempt]:
@@ -83,7 +84,9 @@ class ModelBudgetRepository:
         self._session.add(ErrorResult(org_id=task.org_id, task=task.id, attempt_id=attempt_id, error_message=message))
 
     def set_cycle_timeouts(self, deadline: float | None = None) -> None:
-        remaining = 2000 if deadline is None else min(2000, int((deadline - monotonic()) * 1000))
+        remaining = (
+            CYCLE_TIMEOUT_MS if deadline is None else min(CYCLE_TIMEOUT_MS, int((deadline - monotonic()) * 1000))
+        )
         if remaining <= 0:
             raise TimeoutError("Model Budget admission cycle exceeded its deadline")
         self._session.connection().execute(
